@@ -304,40 +304,86 @@ export const SupervisorTranscript: React.FC<SupervisorTranscriptProps> = ({
     const isSupervisor = event.actor === 'supervisor';
     // Supervisor and task-Agent bubbles both sit on the left; only the human's
     // own messages are right-aligned.
+    // Inter-agent records (agent replies + consults) render as folded cards:
+    // a one-line machine summary is always visible, the full payload expands
+    // on click. Folding is display-only — the event stream stays complete.
+    const isAgentReply = event.actor === 'agent' && event.kind === 'reply';
+    const isConsult = event.kind === 'consult';
+    const folded = isAgentReply || isConsult;
+    const body = folded && isAgentReply
+      ? <SupervisorReplyBody text={event.text} dense={dense} />
+      : <p className={cn('whitespace-pre-wrap break-words leading-relaxed text-foreground', dense && 'text-[11px]')}>{breakNumberedPoints(event.text)}</p>;
+    if (!folded) {
+      return (
+        <div
+          key={event.id}
+          className="flex w-full justify-start gap-2"
+          data-supervisor-event-kind={event.kind}
+          data-supervisor-actor={event.actor}
+        >
+          <span className={cn(
+            'mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md',
+            isSupervisor ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground',
+          )}>
+            {isSupervisor ? <ShieldCheck size={13} /> : <Bot size={13} />}
+          </span>
+          <div className={cn(
+            'max-w-[78%] rounded-lg border px-3 py-2 text-xs',
+            isSupervisor ? 'border-primary/25 bg-primary/5' : 'border-border bg-muted/40',
+          )}>
+            <div className="mb-1 flex items-center gap-2 text-[10px] text-muted-foreground">
+              <span className="font-semibold">
+                {isSupervisor ? t('supervisor.actor.supervisor') : t('supervisor.actor.agent')}
+              </span>
+              {event.round ? <span>{t('supervisor.round', { n: String(event.round) })}</span> : null}
+              <span>{formatSupervisorTime(event.at)}</span>
+              {event.result && (
+                <span className={cn('rounded px-1.5 py-0.5 font-medium', RESULT_TONE[event.result])}>
+                  {t(`supervisor.result.${event.result}`)}
+                </span>
+              )}
+            </div>
+            {body}
+          </div>
+        </div>
+      );
+    }
     return (
-      <div
+      <details
         key={event.id}
-        className="flex w-full justify-start gap-2"
+        className={cn(
+          'max-w-[92%] rounded-lg border px-3 py-1.5 text-xs',
+          isConsult ? 'border-teal-500/25 bg-teal-500/5' : 'border-border bg-muted/40',
+        )}
         data-supervisor-event-kind={event.kind}
         data-supervisor-actor={event.actor}
+        data-supervisor-folded="true"
       >
-        <span className={cn(
-          'mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-md',
-          isSupervisor ? 'bg-primary/15 text-primary' : 'bg-muted text-muted-foreground',
-        )}>
-          {isSupervisor ? <ShieldCheck size={13} /> : <Bot size={13} />}
-        </span>
-        <div className={cn(
-          'max-w-[78%] rounded-lg border px-3 py-2 text-xs',
-          isSupervisor ? 'border-primary/25 bg-primary/5' : 'border-border bg-muted/40',
-        )}>
-          <div className="mb-1 flex items-center gap-2 text-[10px] text-muted-foreground">
-            <span className="font-semibold">
-              {isSupervisor ? t('supervisor.actor.supervisor') : t('supervisor.actor.agent')}
+        <summary className="flex cursor-pointer list-none items-center gap-2 text-[10px] text-muted-foreground">
+          <span className={cn(
+            'flex h-5 w-5 shrink-0 items-center justify-center rounded',
+            isConsult ? 'bg-teal-500/15 text-teal-600' : 'bg-muted text-muted-foreground',
+          )}>
+            {isConsult ? <Sparkles size={11} /> : <Bot size={11} />}
+          </span>
+          <span className="font-semibold">
+            {isConsult
+              ? (isSupervisor ? t('supervisor.consult.lead') : t('supervisor.consult.agent'))
+              : t('supervisor.actor.agent')}
+          </span>
+          {event.round ? <span>{t('supervisor.round', { n: String(event.round) })}</span> : null}
+          <span>{formatSupervisorTime(event.at)}</span>
+          {event.result && (
+            <span className={cn('rounded px-1.5 py-0.5 font-medium', RESULT_TONE[event.result])}>
+              {t(`supervisor.result.${event.result}`)}
             </span>
-            {event.round ? <span>{t('supervisor.round', { n: String(event.round) })}</span> : null}
-            <span>{formatSupervisorTime(event.at)}</span>
-            {event.result && (
-              <span className={cn('rounded px-1.5 py-0.5 font-medium', RESULT_TONE[event.result])}>
-                {t(`supervisor.result.${event.result}`)}
-              </span>
-            )}
-          </div>
-          {(event.actor === 'agent' && event.kind === 'reply')
-            ? <SupervisorReplyBody text={event.text} dense={dense} />
-            : <p className={cn('whitespace-pre-wrap break-words leading-relaxed text-foreground', dense && 'text-[11px]')}>{breakNumberedPoints(event.text)}</p>}
-        </div>
-      </div>
+          )}
+          <span className="min-w-0 flex-1 truncate" title={event.text}>
+            {truncateSupervisorText(event.text, 80)}
+          </span>
+        </summary>
+        <div className="mt-2 border-t border-border/60 pt-2">{body}</div>
+      </details>
     );
   };
 

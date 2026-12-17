@@ -1,0 +1,212 @@
+/*
+ * Theme bridge for @mdxeditor/editor inside the app shell.
+ *
+ * MDXEditor ships design tokens as CSS vars; the app exposes HSL triplets
+ * (--background, --foreground, ...). Mapping them here keeps the WYSIWYG
+ * surface visually identical to the rest of Netcatty in both light and dark
+ * themes. Layout rules are scoped under .mdxeditor-host because MDXEditor
+ * copies its `className` onto the body-level popup container as well — that
+ * copy must receive the tokens but not the flex/height rules.
+ */
+
+.mdxeditor-theme {
+  --basePageBg: hsl(var(--background));
+  --baseBg: hsl(var(--background));
+  --baseBgSubtle: hsl(var(--muted));
+  --baseBgHover: hsl(var(--muted) / 0.65);
+  --baseBgActive: hsl(var(--muted));
+  --baseBorder: hsl(var(--border));
+  --baseBorderHover: hsl(var(--border) / 0.85);
+  --baseLine: hsl(var(--border));
+  --baseSolid: hsl(var(--muted-foreground) / 0.3);
+  --baseSolidHover: hsl(var(--muted-foreground) / 0.45);
+  --baseText: hsl(var(--muted-foreground));
+  --baseTextContrast: hsl(var(--foreground));
+  --accentBase: hsl(var(--primary) / 0.14);
+  --accentBg: hsl(var(--primary) / 0.14);
+  --accentBgHover: hsl(var(--primary) / 0.2);
+  --accentBgActive: hsl(var(--primary) / 0.26);
+  --accentLine: hsl(var(--primary) / 0.4);
+  --accentBorder: hsl(var(--primary) / 0.4);
+  --accentBorderHover: hsl(var(--primary) / 0.6);
+  --accentSolid: hsl(var(--primary));
+  --accentSolidHover: hsl(var(--primary) / 0.9);
+  --accentText: hsl(var(--primary));
+  --accentTextContrast: hsl(var(--primary-foreground));
+
+  font-family: inherit;
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+}
+
+.mdxeditor-host .mdxeditor-theme {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+/* ── Toolbar ─────────────────────────────────────────────────────────── */
+
+.mdxeditor-host .mdxeditor-toolbar {
+  flex: none;
+  gap: 2px;
+  min-height: 34px;
+  padding: 3px 8px;
+  border-bottom: 1px solid hsl(var(--border) / 0.6);
+  background: hsl(var(--background));
+}
+
+.mdxeditor-host .mdxeditor-toolbar button {
+  border-radius: 5px;
+  color: hsl(var(--muted-foreground));
+}
+
+.mdxeditor-host .mdxeditor-toolbar button:hover {
+  background: hsl(var(--muted) / 0.7);
+  color: hsl(var(--foreground));
+}
+
+.mdxeditor-host .mdxeditor-toolbar button[data-state='on'],
+.mdxeditor-host .mdxeditor-toolbar button[aria-pressed='true'] {
+  background: hsl(var(--primary) / 0.16);
+  color: hsl(var(--primary));
+}
+
+.mdxeditor-host .mdxeditor-toolbar [role='separator'] {
+  background: hsl(var(--border) / 0.6);
+  margin: 4px 4px;
+}
+
+/* ── Scroll container ────────────────────────────────────────────────── */
+
+.mdxeditor-host .mdxeditor-root-contenteditable {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* ── Editable prose (Typora-ish) ─────────────────────────────────────── */
+
+.mdxeditor-host .mdxeditor-content-typora {
+  max-width: none;
+  min-height: 100%;
+  padding: 18px 28px 56px;
+  /* Set by TextEditorPane from the shared editor font-size setting. */
+  font-size: var(--netcatty-editor-font-size, 14px);
+  line-height: 1.75;
+  color: hsl(var(--foreground));
+  caret-color: hsl(var(--primary));
+}
+
+.mdxeditor-host .mdxeditor-content-typora:focus,
+.mdxeditor-host .mdxeditor-content-typora:focus-visible {
+  outline: none;
+}
+
+.mdxeditor-host .mdxeditor-content-typora > *:first-child {
+  margin-top: 0;
+}
+
+.mdxeditor-host .mdxeditor-content-typora h1,
+.mdxeditor-host .mdxeditor-content-typora h2,
+.mdxeditor-host .mdxeditor-content-typora h3,
+.mdxeditor-host .mdxeditor-content-typora h4,
+.mdxeditor-host .mdxeditor-content-typora h5,
+.mdxeditor-host .mdxeditor-content-typora h6 {
+  font-weight: 650;
+  line-height: 1.35;
+  margin: 1.1em 0 0.5em;
+  color: hsl(var(--foreground));
+}
+
+.mdxeditor-host .mdxeditor-content-typora h1 {
+  font-size: 1.85em;
+  margin-top: 0.8em;
+}
+
+.mdxeditor-host .mdxeditor-content-typora h2 {
+  font-size: 1.5em;
+  border-bottom: 1px solid hsl(var(--border) / 0.6);
+  padding-bottom: 0.22em;
+}
+
+.mdxeditor-host .mdxeditor-content-typora h3 {
+  font-size: 1.25em;
+}
+
+.mdxeditor-host .mdxeditor-content-typora h4 {
+  font-size: 1.1em;
+}
+
+.mdxeditor-host .mdxeditor-content-typora p {
+  margin: 0.55em 0;
+}
+
+.mdxeditor-host .mdxeditor-content-typora ul,
+.mdxeditor-host .mdxeditor-content-typora ol {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+
+.mdxeditor-host .mdxeditor-content-typora li {
+  margin: 0.18em 0;
+}
+
+.mdxeditor-host .mdxeditor-content-typora blockquote {
+  margin: 0.8em 0;
+  padding: 0.1em 0 0.1em 0.9em;
+  border-left: 3px solid hsl(var(--border));
+  color: hsl(var(--muted-foreground));
+}
+
+.mdxeditor-host .mdxeditor-content-typora a {
+  color: hsl(var(--primary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.mdxeditor-host .mdxeditor-content-typora code {
+  background: hsl(var(--muted));
+  border-radius: 4px;
+  padding: 0.14em 0.36em;
+  font-size: 0.9em;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+.mdxeditor-host .mdxeditor-content-typora pre,
+.mdxeditor-host .mdxeditor-content-typora .cm-editor {
+  background: hsl(var(--muted) / 0.55) !important;
+  border-radius: 6px;
+}
+
+.mdxeditor-host .mdxeditor-content-typora table {
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  width: auto;
+}
+
+.mdxeditor-host .mdxeditor-content-typora th,
+.mdxeditor-host .mdxeditor-content-typora td {
+  border: 1px solid hsl(var(--border));
+  padding: 5px 10px;
+  text-align: left;
+}
+
+.mdxeditor-host .mdxeditor-content-typora th {
+  background: hsl(var(--muted) / 0.6);
+  font-weight: 600;
+}
+
+.mdxeditor-host .mdxeditor-content-typora hr {
+  border: 0;
+  border-top: 1px solid hsl(var(--border));
+  margin: 1.4em 0;
+}
+
+.mdxeditor-host .mdxeditor-content-typora img {
+  max-width: 100%;
+  border-radius: 6px;
+}

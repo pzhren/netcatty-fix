@@ -3,9 +3,11 @@ import type { useSettingsState } from '../application/state/useSettingsState';
 import type { useAppLockState } from '../application/state/useAppLockState';
 import { useSyncExternalStore } from 'react';
 import {
+  closeSettingsOverlay,
   isSettingsOverlayOpen,
   subscribeSettingsOverlay,
 } from '../application/state/settingsOverlay';
+import { APP_BOTTOM_BAR_HEIGHT } from './bottomBarMetrics';
 
 const LazySettingsPage = lazy(() => import('./SettingsPage'));
 
@@ -108,17 +110,55 @@ export const SettingsOverlayHost: React.FC<SettingsOverlayHostProps> = ({ settin
     };
   }, [open]);
 
+  // Clicking anything in the top chrome (server tabs, other tabs, the "+"
+  // button, the window titlebar) closes the settings panel first, then the
+  // original click handler switches the tab as usual. Clicks inside the
+  // overlay itself are ignored, and so are clicks on the settings gear:
+  // React 18 flushes passive effects synchronously within a discrete event,
+  // so when the gear OPENS the panel, this listener is attached before the
+  // same click finishes bubbling to document — without the gear exclusion
+  // the panel would be closed the instant it opens.
+  useEffect(() => {
+    if (!open) return;
+    const onClick = (event: MouseEvent) => {
+      const target = event.target as Element | null;
+      if (!target?.closest) return;
+      if (target.closest('[data-settings-overlay]')) return;
+      if (target.closest('[data-settings-gear]')) return;
+      if (target.closest('[data-top-tabs-root], [data-tab-window-titlebar]')) {
+        closeSettingsOverlay();
+      }
+    };
+    document.addEventListener('click', onClick);
+    return () => document.removeEventListener('click', onClick);
+  }, [open]);
+
+  // Escape closes the overlay too — the panel has no other window-level exit
+  // affordance besides the gear and the header ✕.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeSettingsOverlay();
+    };
+    // Capture phase: settings widgets (search, selects, dialogs) may consume
+    // Escape on bubble; the overlay must still be closable from anywhere.
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [open]);
+
   // Never show settings above the app lock screen.
   if (!open || appLock.locked) return null;
   return (
     <div
       className="fixed inset-x-0 z-[9999] overflow-hidden bg-background"
-      style={{ top: topOffset, bottom: 0 }}
+      // Leave the persistent bottom bar visible and give the panel content
+      // breathing room above the physical bottom edge of the window.
+      style={{ top: topOffset, bottom: APP_BOTTOM_BAR_HEIGHT }}
       data-settings-overlay="open"
     >
       <SettingsOverlayErrorBoundary>
         <Suspense fallback={<SettingsOverlayFallback />}>
-          <LazySettingsPage settings={settings} appLock={appLock} hideClose />
+          <LazySettingsPage settings={settings} appLock={appLock} hideClose fillViewport />
         </Suspense>
       </SettingsOverlayErrorBoundary>
     </div>

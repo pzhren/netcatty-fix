@@ -448,6 +448,7 @@ export const zhTWVaultMessages: Messages = {
   'terminal.toolbar.sendYmodem': 'YMODEM 傳送',
   'terminal.toolbar.receiveYmodem': 'YMODEM 接收',
   'terminal.toolbar.sftp': 'SFTP',
+  'terminal.toolbar.splitPane': '分割畫面',
   'terminal.toolbar.more': '更多操作',
   'terminal.toolbar.scripts': '指令碼',
   'terminal.toolbar.history': '指令歷史',

@@ -19,10 +19,21 @@ import type { ExecutorContext } from '../infrastructure/ai/cattyAgent/executor';
 import {
   filterAgentModelPresetsForCliVersion,
   getAgentModelPresets,
+  getDynamicAgentModels,
   resolveAgentCliVersion,
   resolveAgentModelSelection,
 } from '../infrastructure/ai/types';
 import { getExternalAgentSdkBackend, getManualAgentCommand, matchesManagedAgentConfig } from '../infrastructure/ai/managedAgents';
+import { useDynamicAgentModelsVersion } from '../infrastructure/ai/externalModelCatalog';
+import { classifyTaskMode, parseAgentMention, planTaskPhases, type SmartPhase } from '../application/ai/taskRouter';
+import {
+  requestSemanticMode,
+  resolveHostAgentForMode,
+  type SemanticMode,
+} from '../application/ai/semanticModeRouter';
+import type { AIPermissionMode } from '../infrastructure/ai/types';
+import { ModeConfirmCard } from './ai/ModeConfirmCard';
+import { readHostCollabConfig } from '../infrastructure/ai/hostCollab';
 import { toast } from './ui/toast';
 import { useAgentDiscovery } from '../application/state/useAgentDiscovery';
 import {
@@ -60,6 +71,15 @@ import {
   writeAIPanelLineDensity,
   type AIPanelLineDensity,
 } from '../application/state/aiPanelLineDensity';
+import {
+  AI_CHAT_FONT_SIZES,
+  AI_TEXT_LINE_HEIGHTS,
+  applyAiTypographyCssVars,
+  readAiChatFontSize,
+  readAiTextLineHeight,
+  writeAiChatFontSize,
+  writeAiTextLineHeight,
+} from '../application/state/aiPanelTypography';
 import { useCodexConfigModel } from '../application/state/useCodexConfigModel';
 import {
   useAIChatStreaming,
@@ -71,7 +91,8 @@ import { getScopedHistorySessions } from './ai/scopedHistorySessions';
 import { resolveInheritedAIActiveSessionId } from '../domain/aiWorkspaceScopeInherit';
 import { aiSessionIdSetEqual, exactScopeAISessionsEqual } from '../domain/aiSessionsForScope';
 import { buildExternalAgentHistoryMessagesForBridge } from './ai/externalAgentHistory';
-import { canSendWithAgent, findEnabledExternalAgent } from './ai/agentSendEligibility';
+import { canSendWithAgent, canJoinSquad, findEnabledExternalAgent } from './ai/agentSendEligibility';
+import { useAgentDetection } from '../application/state/agentDetectionStore';
 import { registerGrantPersister } from '../infrastructure/ai/shared/approvalGate';
 import { stopAgentTurn } from '../infrastructure/ai/harness/agentStop';
 import { getAgentRuntime } from '../infrastructure/ai/harness/globalAgentRuntime';
@@ -96,6 +117,7 @@ import {
 } from './AIChatSidePanelHelpers';
 import { AIChatPanelContent } from './AIChatPanelContent';
 import { SupervisorSidePanel } from './ai/SupervisorSidePanel';
+import { CollabSidePanel } from './ai/CollabSidePanel';
 import { SupervisorRunHistoryDrawer } from './ai/SupervisorRunHistoryDrawer';
 import {
   readAiAssistantMode,
@@ -109,7 +131,7 @@ import {
   type SupervisorModelPoolEntry,
   type SupervisorTaskModelChoice,
 } from '../application/state/supervisorLayoutPrefs';
-import { supervisorActions, useSupervisorSession } from '../application/state/supervisorSessionStore';
+import { supervisorActions, supervisorSessionStore, useSupervisorSession } from '../application/state/supervisorSessionStore';
 import { TERMINAL_SIDE_PANEL_INNER_HEADER_CLASS } from './terminalLayer/terminalSidePanelChrome';
 import {
   getAIPanelProfilerProps,
@@ -296,6 +318,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   addMessageToSession,
   updateLastMessage,
   updateMessageById,
+  truncateMessagesFrom,
   persistContextCompaction,
   providers,
   activeProviderId,
@@ -334,14 +357,31 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   onOpenVaultHost,
   onOpenVaultSnippet,
   onOpenVaultSection,
+  externalSendRequest,
+  assistantModeOverride,
+  onAssistantModeChangeOverride,
+  workbenchSquadBar,
 }) => {
   const { t } = useI18n();
+  // Only detected + enabled agents may be offered in any mode (switcher,
+  // @mention, smart-mode confirm card). Full-catalog placeholders stay in
+  // Settings where the user can enable them (2026-12-07).
+  const { detectedIds } = useAgentDetection();
   const scopeKey = `${scopeType}:${scopeTargetId ?? ''}`;
 
   const [showHistory, setShowHistory] = useState(false);
   // 直接对话 ⇄ 自主模式 (persisted): in 自主模式 the user talks to the
   // Supervisor Agent, which in turn drives this session's task Agent.
-  const [assistantMode, setAssistantMode] = useState<AiAssistantMode>(() => readAiAssistantMode());
+  // Embedding surfaces (AI workbench) can override the mode locally.
+  const [assistantMode, setAssistantMode] = useState<AiAssistantMode>(() => assistantModeOverride ?? readAiAssistantMode());
+  // 🧠 智能模式：路由结果确认卡与一次性续发放行标记。
+  const [smartConfirm, setSmartConfirm] = useState<{ text: string; mode: AiAssistantMode; phases?: SmartPhase[]; agentId?: string } | null>(null);
+  /** One-shot agent designated with @mention for the next smart-mode send. */
+  const mentionAgentRef = useRef<string | null>(null);
+  const smartBypassRef = useRef(false);
+  // 语义模式判定是异步的：判定期间锁住发送，防止连点 / 回车触发多次 headless turn。
+  const modeResolvingRef = useRef(false);
+  // 🌐 内置网页浏览浮层（右栏工具按钮打开）。
   // Shared supervisor run state — needed to guard "new chat" in 自主模式.
   const supervisorRunState = useSupervisorSession();
   const [supervisorChatRevision, setSupervisorChatRevision] = useState(0);
@@ -358,8 +398,80 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
 
   const handleAssistantModeChange = useCallback((mode: AiAssistantMode) => {
     setAssistantMode(mode);
-    writeAiAssistantMode(mode);
+    if (onAssistantModeChangeOverride) {
+      onAssistantModeChangeOverride(mode);
+    } else {
+      writeAiAssistantMode(mode);
+    }
+    // Sync the AI workbench mode strip (shares the same assistant mode).
+    try {
+      window.dispatchEvent(new CustomEvent('netcatty:assistant-mode', { detail: { mode } }));
+    } catch {
+      /* ignore */
+    }
+  }, [onAssistantModeChangeOverride]);
+
+  // The external-send effect runs on `nonce` only, so it must reach the latest
+  // mode switcher through a ref instead of capturing this render's closure.
+  const handleAssistantModeChangeRef = useRef(handleAssistantModeChange);
+  handleAssistantModeChangeRef.current = handleAssistantModeChange;
+
+  // Follow assistant-mode changes made elsewhere (e.g. the AI workbench strip).
+  useEffect(() => {
+    const onMode = (event: Event) => {
+      const mode = (event as CustomEvent<{ mode?: AiAssistantMode }>).detail?.mode;
+      if (mode === 'auto' || mode === 'supervisor' || mode === 'collab' || mode === 'smart') setAssistantMode(mode);
+    };
+    window.addEventListener('netcatty:assistant-mode', onMode);
+    return () => window.removeEventListener('netcatty:assistant-mode', onMode);
   }, []);
+
+  // Workbench-style hosts submit through the external send channel instead of
+  // reaching into the composer DOM. `setInputValue` writes currentDraftRef
+  // synchronously, so handleSend immediately sees the text.
+  // In 自主模式 the visible console is the SupervisorSidePanel with its own
+  // composer — route the text there (fill goal + click send) so the message
+  // is not silently written into an invisible session.
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
+  const externalSendNonceRef = useRef(0);
+  useEffect(() => {
+    if (!externalSendRequest) return;
+    if (externalSendRequest.nonce === externalSendNonceRef.current) return;
+    externalSendNonceRef.current = externalSendRequest.nonce;
+    const text = externalSendRequest.text;
+    // The workbench already showed its own mode card and the user confirmed a
+    // specific mode there: take THAT mode. `assistantMode` here is this panel's
+    // local mirror, synced through a window event, so a send dispatched in the
+    // same tick still sees the previous mode — and would either open a second
+    // smart confirm card or route to the wrong console.
+    const requestedMode = externalSendRequest.mode;
+    if (requestedMode && requestedMode !== assistantMode) {
+      handleAssistantModeChangeRef.current?.(requestedMode);
+    }
+    const effectiveMode = requestedMode ?? assistantMode;
+    // @mention designation from the workbench wins over the session's agent.
+    if (externalSendRequest.agentId) mentionAgentRef.current = externalSendRequest.agentId;
+    if (!text.trim()) return;
+    if (effectiveMode === 'supervisor') {
+      const root = panelRootRef.current;
+      const input = root?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
+      const sendButton = root?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
+      if (input && sendButton) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        setter?.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.setTimeout(() => sendButton.click(), 60);
+        return;
+      }
+    }
+    // The workbench already ran its own ModeConfirmCard before dispatching
+    // here — skip this panel's smart confirmation gate so the message is sent
+    // immediately instead of asking the user to confirm a second time.
+    smartBypassRef.current = true;
+    setInputValue(text);
+    void handleSend();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalSendRequest?.nonce]);
 
   const handleSupervisorModelChange = useCallback((choice: SupervisorBrainModelChoice | null) => {
     setSupervisorModel(choice);
@@ -447,6 +559,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const explicitPanelView = panelViewByScope[scopeKey];
   const currentDraft = draftsByScope[scopeKey] ?? null;
   const pendingComposerTextRef = useRef<string | null>(null);
+  // Remembers text written by a non-composer path (workbench confirm, smart
+  // rerun) so the DOM reconciliation below cannot replace it with a stale
+  // composer value before React flushes the new draft into the textarea.
+  const programmaticDraftRef = useRef<{ text: string; at: number } | null>(null);
   const visibleHistorySessionIds = useMemo(
     () => new Set(historySessions.map((session) => session.id)),
     [historySessions],
@@ -460,12 +576,27 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     visibleSessionIds: visibleHistorySessionIds,
   });
   const normalizedPanelView = useMemo<AIPanelView>(
-    () => resolveDisplayedPanelView(explicitPanelView, currentDraft != null, historySessions, persistedSessionId, scopeType),
-    [explicitPanelView, currentDraft, historySessions, persistedSessionId, scopeType],
+    () => resolveDisplayedPanelView(
+      explicitPanelView,
+      currentDraft != null,
+      historySessions,
+      persistedSessionId,
+      scopeType,
+      // Scoped history lags `createSession` by a render. Consult the global
+      // store so the explicit session view survives that gap; otherwise the
+      // panel demoted to draft, cleared the active session, and reopened the
+      // welcome composer for a message that had already been sent.
+      (sessionId) => sessions.some((session) => session.id === sessionId),
+    ),
+    [explicitPanelView, currentDraft, historySessions, persistedSessionId, scopeType, sessions],
   );
   const activeSession = useMemo(
-    () => resolveDisplayedSession(normalizedPanelView, historySessions),
-    [normalizedPanelView, historySessions],
+    () => resolveDisplayedSession(
+      normalizedPanelView,
+      historySessions,
+      (sessionId) => sessions.find((session) => session.id === sessionId) ?? null,
+    ),
+    [normalizedPanelView, historySessions, sessions],
   );
   const activeSessionId = normalizedPanelView.mode === 'session' ? normalizedPanelView.sessionId : null;
   const isStreaming = activeSessionId ? streamingSessionIds.has(activeSessionId) : false;
@@ -477,6 +608,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const files = currentDraft?.attachments ?? [];
   const panelViewRef = useRef(normalizedPanelView);
   panelViewRef.current = normalizedPanelView;
+  // Scope gate for remote phone sends: only claim commands whose target
+  // session belongs to this tab's scope (see useMonitorBridge deferred router).
+  const visibleHistorySessionIdsRef = useRef(visibleHistorySessionIds);
+  visibleHistorySessionIdsRef.current = visibleHistorySessionIds;
   const permissionModeRef = useRef(globalPermissionMode);
   permissionModeRef.current = globalPermissionMode;
   const sendEpochRef = useRef(0);
@@ -625,6 +760,21 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     });
   }, []);
 
+  // Typography prefs (2026-12-11): chat message font size + line height shared
+  // by all three workbench columns. CSS vars live on <html> so the left rail
+  // and folder tree (outside this panel) pick them up too.
+  const [aiChatFontSize, setAiChatFontSize] = useState(readAiChatFontSize);
+  const [aiTextLineHeight, setAiTextLineHeight] = useState(readAiTextLineHeight);
+  useEffect(() => {
+    applyAiTypographyCssVars(aiChatFontSize, aiTextLineHeight);
+  }, [aiChatFontSize, aiTextLineHeight]);
+  const handleAiChatFontSizeChange = useCallback((size: number) => {
+    setAiChatFontSize(writeAiChatFontSize(size));
+  }, []);
+  const handleAiTextLineHeightChange = useCallback((value: number) => {
+    setAiTextLineHeight(writeAiTextLineHeight(value));
+  }, []);
+
   const ensureScopeDraft = useCallback((agentId: string) => {
     ensureDraftForScope(scopeKey, agentId);
   }, [ensureDraftForScope, scopeKey]);
@@ -684,6 +834,56 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     ));
   }, [currentAgentId, enterScopeDraftMode, updateScopeDraft]);
 
+  /**
+   * The chat composer owns an uncontrolled textarea and only pushes text up on
+   * blur/Enter/submit. A send triggered by a path that does not commit first
+   * (Enter → form submit while the composer was focused, or a programmatic
+   * submit) can therefore arrive with a stale draft. Detect the mismatch and
+   * adopt the DOM text as the pending composer text before dispatch, otherwise
+   * `clearScopeDraft` erases the just-sent words and the session never sees them.
+   *
+   * Runs synchronously inside `handleSend`, so `flushDraftText` below picks the
+   * value up on the same tick.
+   */
+  const reconcilePendingComposerText = useCallback((draftText: string | undefined) => {
+    if (typeof document === 'undefined') return;
+    // Scope to this panel's own composer: a second AI panel or a parked copy
+    // can hold the same data attribute, and the first match is not necessarily
+    // the one that triggered this send.
+    const root = panelRootRef.current;
+    const composer = (root ?? document).querySelector<HTMLTextAreaElement>('[data-ai-chat-composer]');
+    if (!composer) return;
+    const draftTextValue = draftText ?? '';
+    const composerValue = composer.value ?? '';
+    if (composerValue === draftTextValue) return;
+    // The composer is empty while the draft still holds text: the user cleared
+    // it, or the panel re-mounted between keystroke and send. Draft wins — an
+    // empty composer must not wipe a real draft.
+    if (!composerValue.trim() && draftTextValue.trim()) return;
+    // A programmatic dispatch (workbench confirm, smart rerun) wrote the
+    // authoritative text into the draft on this tick. Until that draft reaches
+    // the composer, its DOM value is stale, and adopting it would send the
+    // previous message instead of the one the user just confirmed.
+    const programmatic = programmaticDraftRef.current;
+    if (
+      programmatic
+      && draftTextValue === programmatic.text
+      && Date.now() - programmatic.at < 10_000
+    ) {
+      return;
+    }
+    // Any other mismatch: the composer holds text the draft has not committed
+    // yet. This is the workbench dispatch path — the draft scope is entered right
+    // before sending, so the mounted composer shows the value while the
+    // persisted draft is still empty. Trusting the draft made `handleSend` read
+    // "" and bail out of the empty-text guard, which is exactly the
+    // "confirm 之后还得再点一次发送" bug.
+    pendingComposerTextRef.current = composerValue;
+    currentDraftRef.current = currentDraftRef.current
+      ? { ...currentDraftRef.current, text: composerValue, updatedAt: Date.now() }
+      : currentDraftRef.current;
+  }, []);
+
   const setInputValue = useCallback((value: string) => {
     const base = currentDraftRef.current ?? {
       text: '',
@@ -693,8 +893,17 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       updatedAt: Date.now(),
     };
     pendingComposerTextRef.current = value;
+    programmaticDraftRef.current = { text: value, at: Date.now() };
     currentDraftRef.current = { ...base, text: value, updatedAt: Date.now() };
-  }, [currentAgentId]);
+    // ⚠️ pendingComposerTextRef 是 ref，只有「面板隐藏 / 切会话 / 换 scope」
+    // 时 flushDraftText 才会把它回填进 draft 并触发重渲染。面板正可见时
+    // （消息区「添加到对话」、引号按钮这类原地插入）光写 ref 不会渲染，
+    // 用户点了按钮看起来「没反应」。这里同步写一次 draft 状态，保证同一拍内
+    // 重渲染把文本塞进 composer；inputValue 读的是 pending ref，两者同值不冲突。
+    updateScopeDraft(currentAgentId, (current) => (
+      current.text === value ? current : { ...current, text: value, updatedAt: Date.now() }
+    ));
+  }, [currentAgentId, updateScopeDraft]);
 
   const addFiles = useCallback(async (inputFiles: File[]) => {
     enterScopeDraftMode(currentAgentId, panelViewRef.current.mode === 'session');
@@ -1143,6 +1352,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const canSteerCurrentTurn = Boolean(activeSessionId && isStreaming && isCodexAppServer);
   const hasCodexCustomConfig = Boolean(codexConfigModel) && isCodexManagedAgent;
 
+  const dynamicModelsVersion = useDynamicAgentModelsVersion();
   const agentModelPresets = useMemo(() => {
     const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
     const runtimeEntry = runtimeAgentModelPresets[currentAgentId];
@@ -1150,7 +1360,14 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       ? runtimeEntry.models
       : undefined;
     if (hasCodexCustomConfig && codexConfigModel) {
-      return [{ id: codexConfigModel, name: codexConfigModel }];
+      // Keep the CLI-configured model pinned on top, but still offer every
+      // model the local gateway (magpie etc.) exposes instead of one entry.
+      const backend = String(getExternalAgentSdkBackend(currentAgentConfig) || '').toLowerCase();
+      const gatewayModels = getDynamicAgentModels(backend === 'claude' ? 'claude' : 'codex');
+      return [
+        { id: codexConfigModel, name: codexConfigModel },
+        ...gatewayModels.filter((preset) => preset.id !== codexConfigModel),
+      ];
     }
     if (runtimePresets) return runtimePresets;
     const presets = getAgentModelPresets(
@@ -1168,6 +1385,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     hasCodexCustomConfig,
     codexConfigModel,
     discoveredAgents,
+    dynamicModelsVersion,
   ]);
 
   const selectedAgentModel = useMemo(() => {
@@ -1189,9 +1407,11 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   }, [currentAgentConfig, currentAgentId, agentModelMap, agentModelPresets]);
 
   const inputAgentId = activeSession?.agentId ?? currentDraft?.agentId ?? currentAgentId;
+  // 确认卡（执行前确认）期间不算「正在发送」：此时回车/点按钮应继续走确认
+  // 流程而不是被 isSending 守卫静默吞掉（2026-12-08 用户要求回车直接发送）。
   const canSendCurrentAgent = useMemo(
-    () => !isSending && canSendWithAgent(inputAgentId, externalAgents),
-    [inputAgentId, externalAgents, isSending],
+    () => (!isSending || Boolean(smartConfirm)) && canSendWithAgent(inputAgentId, externalAgents),
+    [inputAgentId, externalAgents, isSending, smartConfirm],
   );
 
   // Shared supervisor/task model pool: every entry names its vendor and
@@ -1345,14 +1565,90 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   }, [currentAgentId, enterScopeDraftMode, updateScopeDraft]);
 
 
+  // @mention in smart mode: resolve the token against the detected + enabled
+  // agents (built-in Catty + probed CLIs), same list as the workbench.
+  const mentionAgentOptions = useMemo(() => [
+    { id: 'catty', name: t('ai.defaultAgent.catty') },
+    ...externalAgents
+      .filter((agent) => canJoinSquad(agent.id, externalAgents, detectedIds))
+      .map((agent) => ({ id: agent.id, name: agent.name || agent.id })),
+  ], [externalAgents, detectedIds, t]);
+
   const handleSend = useCallback(async () => {
     const draft = currentDraftRef.current;
     const currentPanelView = panelViewRef.current;
     const currentSessionView = activeSessionRef.current;
-    if (!validateNoteMentions(draft?.attachments ?? [])) return;
-    const trimmed = draft?.text.trim() ?? '';
+    // Adopt text that is still sitting in the composer DOM but not yet in the
+    // draft (Enter-submit races the blur commit); without this the send reads an
+    // empty draft and bails out silently.
+    reconcilePendingComposerText(draft?.text);
+    const liveDraft = currentDraftRef.current ?? draft;
+    if (!validateNoteMentions(liveDraft?.attachments ?? [])) return;
+    let trimmed = liveDraft?.text.trim() ?? '';
+    // 🧠 智能模式 (2026-12-09 用户要求)：单任务不再强制弹「执行方案确认卡」。
+    // 路由到监管（单 agent 直答）→ 不弹卡，用路由后的文本继续走直发流程；
+    // 路由到监督 → 转交监督控制台直接执行；只有路由到协作（多 agent、需要
+    // 确认分配）才弹卡。手动选模式时仍走确认卡。
+    //
+    // 模式判定（2026-12-10 用户要求）：交给主代理大模型按【语义意图】判断，
+    // 不再用长度 / 分句数 / 关键词规则拍板。判定期间锁发送，失败兜底 auto。
+    if (assistantMode === 'smart' && trimmed && !smartBypassRef.current) {
+      if (modeResolvingRef.current) return;
+      const mention = parseAgentMention(trimmed, mentionAgentOptions);
+      const routedText = mention ? mention.cleanedText : trimmed;
+      let routedMode: SemanticMode;
+      modeResolvingRef.current = true;
+      setIsSending(true);
+      try {
+        const host = resolveHostAgentForMode({
+          externalAgents,
+          agentModelMap,
+          hostAgentId: readHostCollabConfig().hostAgentId,
+        });
+        const decision = await requestSemanticMode({
+          task: routedText,
+          host,
+          permissionMode: globalPermissionMode as AIPermissionMode | undefined,
+        });
+        routedMode = decision.mode;
+      } catch {
+        // 理论上 requestSemanticMode 内部已吞掉所有异常；这里是最后一道保险。
+        const fallback = classifyTaskMode(routedText).mode;
+        routedMode = fallback === 'supervisor' || fallback === 'collab' ? fallback : 'auto';
+      } finally {
+        modeResolvingRef.current = false;
+        setIsSending(false);
+      }
+      if (routedMode === 'supervisor') {
+        if (mention?.agentId) mentionAgentRef.current = mention.agentId;
+        handleAssistantModeChange('supervisor');
+        window.setTimeout(() => {
+          const input = panelRootRef.current?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
+          const sendButton = panelRootRef.current?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
+          if (!input || !sendButton) return;
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+          setter?.call(input, routedText);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          window.setTimeout(() => sendButton.click(), 60);
+        }, 300);
+        return;
+      }
+      if (routedMode === 'collab') {
+        setSmartConfirm({
+          text: routedText,
+          mode: routedMode,
+          phases: planTaskPhases(routedText),
+          agentId: mention?.agentId,
+        });
+        return;
+      }
+      // auto: send the routed text directly (no confirm card).
+      if (mention?.agentId) mentionAgentRef.current = mention.agentId;
+      trimmed = routedText;
+    }
+    smartBypassRef.current = false;
     const sendScopeKey = scopeKey;
-    const attachments = (draft?.attachments ?? []).map((file) => ({
+    const attachments = (liveDraft?.attachments ?? []).map((file) => ({
       base64Data: file.base64Data,
       mediaType: file.mediaType,
       filename: file.filename,
@@ -1372,17 +1668,19 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       (attachment) => isVaultNoteAttachment(attachment) && attachment.vaultNoteTitle,
     )?.vaultNoteTitle ?? '';
     const titleText = trimmed || noteOnlyTitle.trim();
-    const sendAgentId = currentSessionView?.agentId ?? draft?.agentId ?? currentAgentId;
+    const sendAgentId = mentionAgentRef.current
+      ?? (currentSessionView?.agentId ?? liveDraft?.agentId ?? currentAgentId);
+    mentionAgentRef.current = null;
     const agentConfig = sendAgentId !== 'catty' ? findEnabledExternalAgent(externalAgents, sendAgentId) : undefined;
     if (sendAgentId !== 'catty' && !agentConfig) return;
 
-    const selectedSkillSlugs = draft?.selectedUserSkillSlugs ?? [];
+    const selectedSkillSlugs = liveDraft?.selectedUserSkillSlugs ?? [];
     const modelPrompt = buildPromptWithTerminalSelectionAttachments(trimmed, attachments);
     const modelAttachments = attachments.filter((attachment) => !isInlineTextAttachment(attachment));
     const isDraftMode = currentPanelView.mode === 'draft';
 
     flushDraftText();
-    const submittedText = draft?.text ?? '';
+    const submittedText = liveDraft?.text ?? '';
     const keepPendingAfterSend = () => {
       const pending = pendingComposerTextRef.current;
       return pending != null && pending !== submittedText;
@@ -1475,7 +1773,6 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       if (isAIChatSessionStreaming(sessionId)) {
         return;
       }
-
       const isExternalAgent = sendAgentId !== 'catty';
 
       const sendActiveProvider = isExternalAgent ? activeProvider : effectiveActiveProvider;
@@ -1508,7 +1805,6 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         }
         return;
       }
-
       addMessageToSession(sessionId, {
         id: generateId(), role: 'user', content: trimmed,
         ...(attachments.length > 0 ? { attachments } : {}),
@@ -1602,11 +1898,128 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     scopeType, scopeTargetId, scopeHostIds, scopeLabel, commandBlocklist, commandTimeout, responseIdleTimeout, webSearchConfig, buildExecutorContextForScope,
     toolIntegrationMode,
     clearScopeDraft, showScopeSessionView, setActiveSessionId,
-    flushDraftText, currentAgentConfig, buildExternalAgentRuntimeModelTarget,
+    flushDraftText, reconcilePendingComposerText, currentAgentConfig, buildExternalAgentRuntimeModelTarget,
     loadSdkRuntimeModelCatalog, applySdkRuntimeModelCatalog,
+    mentionAgentOptions, assistantMode,
   ]);
   const handleSendRef = useRef(handleSend);
   handleSendRef.current = handleSend;
+
+  // 🧠 智能模式确认后执行：切到目标模式，再按该模式的入口派发任务文本。
+  // 多阶段计划（phases.length > 1）时逐阶段串行执行：supervisor 阶段等待
+  // 监管 run 终态，collab 阶段等待 netcatty:collab-run-done；上一阶段的
+  // 产出摘要拼进下一阶段 prompt 作为上下文衔接。
+  const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+  const waitForSupervisorTerminal = useCallback(async (startedBefore: number, timeoutMs = 60 * 60_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await sleep(2000);
+      const snap = supervisorSessionStore.getSnapshot();
+      const terminal = snap.status === 'completed'
+        || snap.status === 'stopped'
+        || snap.status === 'error'
+        || snap.status === 'idle';
+      if (terminal && snap.updatedAt !== null && snap.updatedAt > startedBefore) return snap;
+      if (snap.finishedAt !== null && snap.finishedAt > startedBefore) return snap;
+    }
+    return null;
+  }, []);
+  const waitForCollabDone = useCallback(async (timeoutMs = 2 * 60 * 60_000) => {
+    return new Promise<{ finalText?: string; error?: string } | null>((resolve) => {
+      const timer = window.setTimeout(() => { window.removeEventListener('netcatty:collab-run-done', onDone); resolve(null); }, timeoutMs);
+      const onDone = (event: Event) => {
+        window.clearTimeout(timer);
+        window.removeEventListener('netcatty:collab-run-done', onDone);
+        const detail = (event as CustomEvent<{ finalText?: string; error?: string }>).detail || {};
+        resolve(detail);
+      };
+      window.addEventListener('netcatty:collab-run-done', onDone);
+    });
+  }, []);
+  const runSmartPipeline = useCallback(async (phases: SmartPhase[]) => {
+    let carry = '';
+    for (let index = 0; index < phases.length; index++) {
+      const phase = phases[index];
+      const phasePrompt = carry
+        ? `${phase.goal}\n\n（上一阶段产出摘要，供衔接参考：\n${carry.slice(0, 2000)}）`
+        : phase.goal;
+      if (phase.mode === 'supervisor') {
+        handleAssistantModeChange('supervisor');
+        await sleep(500);
+        const startedBefore = Date.now();
+        const input = panelRootRef.current?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
+        const sendButton = panelRootRef.current?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
+        if (input && sendButton) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+          setter?.call(input, phasePrompt);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          await sleep(80);
+          sendButton.click();
+          const snap = await waitForSupervisorTerminal(startedBefore);
+          const lastRound = snap?.rounds?.length ? snap.rounds[snap.rounds.length - 1] : null;
+          carry = lastRound?.text || lastRound?.digest || carry;
+        }
+        continue;
+      }
+      if (phase.mode === 'collab') {
+        handleAssistantModeChange('collab');
+        await sleep(500);
+        const donePromise = waitForCollabDone();
+        try { window.dispatchEvent(new CustomEvent('netcatty:collab-task', { detail: { text: phasePrompt, autoRun: true } })); } catch { /* ignore */ }
+        const done = await donePromise;
+        carry = done?.finalText || carry;
+        continue;
+      }
+      // auto phase: plain chat send; completion is best-effort via isStreaming.
+      handleAssistantModeChange('auto');
+      smartBypassRef.current = true;
+      setInputValue(phasePrompt);
+      await sleep(400);
+      void handleSendRef.current();
+      await sleep(5000);
+    }
+  }, [handleAssistantModeChange, setInputValue, waitForSupervisorTerminal, waitForCollabDone]);
+  const runSmartConfirm = useCallback((target: AiAssistantMode, phases?: SmartPhase[]) => {
+    const text = smartConfirm?.text ?? '';
+    const agentId = smartConfirm?.agentId;
+    setSmartConfirm(null);
+    if (!text) return;
+    // @mention designates the sending agent for the direct (auto) path; for
+    // supervisor/collab consoles their own agent configs remain in charge.
+    if (agentId && (target === 'smart' || target === 'auto')) mentionAgentRef.current = agentId;
+    if (phases && phases.length > 1) {
+      void runSmartPipeline(phases);
+      return;
+    }
+    if (target === 'smart' || target === 'auto') {
+      handleAssistantModeChange('auto');
+      smartBypassRef.current = true;
+      setInputValue(text);
+      // 确认后立即发送：不再依赖定时器套定时器（用户在确认卡上按回车时，
+      // 任何一层被 isSending/守卫吞掉都会表现为「回车没反应」）。
+      window.setTimeout(() => {
+        setIsSending(false);
+        void handleSendRef.current();
+      }, 350);
+      return;
+    }
+    handleAssistantModeChange(target);
+    window.setTimeout(() => {
+      if (target === 'collab') {
+        // CollabSidePanel listens on mount; dispatch after the mode remount.
+        try { window.dispatchEvent(new CustomEvent('netcatty:collab-task', { detail: { text } })); } catch { /* ignore */ }
+        return;
+      }
+      const input = panelRootRef.current?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
+      const sendButton = panelRootRef.current?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
+      if (input && sendButton) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+        setter?.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.setTimeout(() => sendButton.click(), 60);
+      }
+    }, 400);
+  }, [smartConfirm, handleAssistantModeChange, setInputValue, runSmartPipeline]);
 
   const handleCompact = useCallback(async () => {
     const session = activeSessionRef.current;
@@ -1778,20 +2191,41 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     stopStreamingForSession(activeSessionId);
   }, [activeSessionId, stopStreamingForSession]);
 
-  // ── Phone monitoring bridge: Bark push + dashboard remote control ──
+  // ── Phone monitoring bridge: dashboard remote control + live stream ──
   const handleMonitorRemoteSend = useCallback((payload: { sessionId: string | null; text: string }) => {
     const targetId = payload.sessionId;
-    if (targetId && targetId !== activeSessionRef.current?.id) {
-      showScopeSessionView(targetId);
-      setActiveSessionId(targetId);
+    if (targetId) {
+      // Stale snapshot id (session deleted on desktop): dropping is safer than
+      // silently creating a new session the user did not pick.
+      if (!sessionsRef.current.some((session) => session.id === targetId)) return;
+      if (targetId !== activeSessionRef.current?.id) {
+        showScopeSessionView(targetId);
+        setActiveSessionId(targetId);
+      }
     }
     setInputValue(payload.text);
-    setTimeout(() => { void handleSendRef.current(); }, 80);
+    // Wait until the panel view actually lands on the target session before
+    // sending. If it never settles (e.g. the view keeps getting demoted),
+    // DO NOT fall through to handleSend: its draft branch would create a
+    // brand-new session instead of continuing the phone-selected one. The
+    // text simply stays in the composer, nothing is lost.
+    const trySend = (attempt: number) => {
+      const view = panelViewRef.current;
+      const settled = !targetId || (view.mode === 'session' && view.sessionId === targetId && activeSessionRef.current?.id === targetId);
+      if (settled) {
+        void handleSendRef.current();
+        return;
+      }
+      if (attempt >= 40) return;
+      setTimeout(() => trySend(attempt + 1), 50);
+    };
+    setTimeout(() => trySend(0), 50);
   }, [setActiveSessionId, setInputValue, showScopeSessionView]);
   useMonitorBridge({
     sessions,
     streamingSessionIds,
     onRemoteSend: handleMonitorRemoteSend,
+    shouldHandleRemoteSend: (cmd) => !cmd.sessionId || visibleHistorySessionIdsRef.current.has(cmd.sessionId),
     onRemoteStop: (sessionId) => {
       const id = sessionId ?? activeSessionRef.current?.id;
       if (id) void stopStreamingForSession(id);
@@ -1803,11 +2237,17 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const [branchInput, setBranchInput] = useState('');
   const branchSessionIdRef = useRef<string | null>(null);
   branchSessionIdRef.current = branchSessionId;
+  // 2026-11-23 用户要求：启用分支后不显示历史对话信息。分支会话仍完整继承
+  // 截断点之前的历史（作为模型上下文），但显示层从分支点之后开始 —— 初始
+  // 为空，只有分支里的新发言可见。切回主线不受影响。
+  const branchForkCountRef = useRef(0);
   const branchSession = useMemo(
     () => (branchSessionId ? sessions.find((session) => session.id === branchSessionId) ?? null : null),
     [branchSessionId, sessions],
   );
-  const branchMessages = branchSession?.messages ?? [];
+  const branchMessages = branchSession && branchForkCountRef.current > 0
+    ? branchSession.messages.slice(branchForkCountRef.current)
+    : branchSession?.messages ?? [];
   const isBranchStreaming = branchSessionId ? streamingSessionIds.has(branchSessionId) : false;
 
   /**
@@ -1827,10 +2267,28 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       deleteSession(previous);
     }
     setBranchInput('');
+    // Hide inherited history from the branch display (context is kept for the
+    // model — see branchForkCountRef above).
+    branchForkCountRef.current = created.messages.length;
     setBranchSessionId(created.id);
   }, [createBranchSession, deleteSession, stopStreamingForSession]);
 
+  /**
+   * 「回退」某条用户消息（2026-12-10 用户要求）：删掉这条及其之后的所有消息
+   * （含 AI 回复），并把这条文字回填输入框，相当于「从这里重来」。
+   */
+  const handleRewindMessage = useCallback((messageId: string, text: string) => {
+    const session = activeSessionRef.current;
+    if (!session) return;
+    // 有正在进行的流式回复时先停掉，避免被截断的回复继续写回。
+    if (isAIChatSessionStreaming(session.id)) void stopStreamingForSession(session.id);
+    const removed = truncateMessagesFrom ? truncateMessagesFrom(session.id, messageId) : null;
+    // 无论截断与否都把文字回填，方便用户直接编辑重发。
+    setInputValue(removed ?? text);
+  }, [truncateMessagesFrom, setInputValue, stopStreamingForSession]);
+
   const handleCloseBranch = useCallback(() => {
+    branchForkCountRef.current = 0;
     setBranchSessionId(null);
   }, []);
 
@@ -2059,7 +2517,8 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   return (
     <React.Profiler {...getAIPanelProfilerProps('AIChatSidePanel.Active')}>
       <div
-        className="h-full min-h-0"
+        ref={panelRootRef}
+        className="relative h-full min-h-0"
         style={{ zoom: aiPanelFontScale !== 1 ? aiPanelFontScale : undefined }}
         data-ai-panel-zoom={aiPanelFontScale !== 1 ? String(aiPanelFontScale) : undefined}
         data-ai-panel-line={aiPanelLineDensity === 'compact' ? 'compact' : undefined}
@@ -2067,12 +2526,37 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         aria-hidden={isVisible ? undefined : true}
         inert={isVisible ? undefined : true}
       >
+      {smartConfirm && (
+        <ModeConfirmCard
+          t={t}
+          text={smartConfirm.text}
+          proposedMode={smartConfirm.mode}
+          specifiedAgentId={smartConfirm.agentId}
+          phases={smartConfirm.phases}
+          source="smart"
+          agentOptions={[
+            { id: 'catty', name: t('ai.defaultAgent.catty'), builtin: true },
+            ...externalAgents
+              .filter((agent) => canJoinSquad(agent.id, externalAgents, detectedIds))
+              .map((agent) => ({ id: agent.id, name: agent.name || agent.id, builtin: false })),
+          ]}
+          collabConfig={readHostCollabConfig()}
+          onConfirm={runSmartConfirm}
+          onCancel={() => setSmartConfirm(null)}
+        />
+      )}
       <AIChatPanelContent
         parked={!isVisible}
         sending={isSending || isResettingSupervisorChat}
         t={t}
         lineDensity={aiPanelLineDensity}
         onToggleLineDensity={handleToggleAIPanelLineDensity}
+        chatFontSize={aiChatFontSize}
+        chatFontSizes={AI_CHAT_FONT_SIZES}
+        onChatFontSizeChange={handleAiChatFontSizeChange}
+        textLineHeight={aiTextLineHeight}
+        textLineHeights={AI_TEXT_LINE_HEIGHTS}
+        onTextLineHeightChange={handleAiTextLineHeightChange}
         currentAgentId={currentAgentId}
         externalAgents={externalAgents}
         discoveredAgents={discoveredAgents}
@@ -2142,8 +2626,11 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         onOpenVaultSection={onOpenVaultSection}
         branch={branchChat ?? undefined}
         onBranchFromMessage={handleBranchFromMessage}
+        onRewindMessage={handleRewindMessage}
         assistantMode={assistantMode}
+        workbenchSquadBar={workbenchSquadBar}
         onAssistantModeChange={handleAssistantModeChange}
+        // 编辑器模式不需要 header 的 🌐 浏览网页入口（用户 2026-12-06）；网页入口保留在工作台欢迎页。
         supervisorPane={(
           <SupervisorSidePanel
             key={supervisorChatRevision}
@@ -2157,10 +2644,19 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
             taskModelFallback={modelDisplayName}
             taskAgentId={currentAgentId}
             onEnsureSession={ensureSupervisorSession}
+            externalAgents={externalAgents}
           />
         )}
         supervisorHistoryPane={(
           <SupervisorRunHistoryDrawer onClose={() => setShowHistory(false)} />
+        )}
+        collabPane={(
+          <CollabSidePanel
+            t={t}
+            externalAgents={externalAgents}
+            permissionMode={globalPermissionMode}
+            terminalSessions={terminalSessions}
+          />
         )}
       />
       </div>
@@ -2243,6 +2739,10 @@ export function aiChatSidePanelPropsAreEqual(
   if (prev.onOpenVaultHost !== next.onOpenVaultHost) return false;
   if (prev.onOpenVaultSnippet !== next.onOpenVaultSnippet) return false;
   if (prev.onOpenVaultSection !== next.onOpenVaultSection) return false;
+  if ((prev.externalSendRequest?.nonce ?? 0) !== (next.externalSendRequest?.nonce ?? 0)) return false;
+  if (prev.assistantModeOverride !== next.assistantModeOverride) return false;
+  if (prev.workbenchSquadBar !== next.workbenchSquadBar) return false;
+  if (prev.onAssistantModeChangeOverride !== next.onAssistantModeChangeOverride) return false;
 
   const scopeKey = `${prev.scopeType}:${prev.scopeTargetId ?? ''}`;
   if (

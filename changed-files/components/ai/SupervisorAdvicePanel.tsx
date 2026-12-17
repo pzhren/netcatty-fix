@@ -5,7 +5,7 @@
  * 自主模式's console is an operations surface (dispatch / queue / interrupt).
  * Planning an idea or an experiment needs a conversation surface: no dispatch,
  * no round bookkeeping, just a thread that converges on a plan. Whatever comes
- * out of it is distilled into an 「执行简报」 which can be applied to the
+ * out of it is distilled into an 「执行计划」 which can be applied to the
  * autonomous run as its goal + initial plan, and which the supervisor brain
  * keeps in context on every later round.
  *
@@ -18,6 +18,8 @@ import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   ChevronLeft,
+  Check,
+  Copy,
   Eraser,
   FileText,
   GitBranch,
@@ -82,6 +84,9 @@ interface SupervisorAdvicePanelProps {
   onBack: () => void;
   /** Hand the distilled brief back to the console (goal + plan). */
   onApplyBrief: (payload: { goal: string; steps: string[]; briefText: string }) => void;
+  /** 进入研讨: external context (e.g. the run summary) quoted into the composer.
+   * `nonce` changes on every hand-off, so re-clicking re-injects. */
+  seedDraft?: { text: string; nonce: number } | null;
 }
 
 const STARTER_KEYS = [
@@ -187,8 +192,8 @@ const BriefCard: React.FC<{
       data-supervisor-advice-brief="true"
     >
       <div className="mb-1 flex items-center gap-1 text-[10px] font-semibold text-emerald-600">
-        <FileText size={11} />
-        {t('supervisor.side.adviceBrief')}
+        <FileText size={11} className="ti-amber" />
+        {t('supervisor.side.adviceBriefBadge')}
       </div>
       {brief.goal && (
         <p className="text-[11px] leading-relaxed text-foreground">
@@ -244,12 +249,23 @@ const MessageRow: React.FC<{
   /** Hover actions are suppressed while a turn is streaming. */
   actionsEnabled: boolean;
 }> = ({ message, t, appliedBriefId, onApplyBrief, onEdit, onBranch, onQuote, actionsEnabled }) => {
+  const [copied, setCopied] = useState(false);
   if (message.hidden) return null;
   const isUser = message.role === 'user';
   const failed = message.status === 'error';
+  const copyMessageText = () => {
+    const text = message.brief ? adviceBriefMarkdown(message.brief) : message.text;
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      },
+      () => toast.error(t('supervisor.side.adviceBriefFailed')),
+    );
+  };
   return (
     <div
-      className={cn('group relative flex w-full gap-2', isUser ? 'justify-end' : 'justify-start')}
+      className={cn('group flex w-full gap-2', isUser ? 'justify-end' : 'justify-start')}
       data-supervisor-advice-message={message.id}
       data-supervisor-advice-role={message.role}
     >
@@ -258,75 +274,120 @@ const MessageRow: React.FC<{
           <ShieldCheck size={13} />
         </span>
       )}
-      <div
-        className={cn(
-          // min-w-0 + overflow-hidden keep the automatic flex minimum from
-          // blowing the bubble wider than the thread in narrow windows.
-          'min-w-0 max-w-[86%] overflow-hidden rounded-lg border px-2.5 py-1.5',
-          isUser
-            ? 'border-primary/25 bg-primary/[0.07]'
-            : failed
-              ? 'border-rose-500/30 bg-rose-500/5'
-              : 'border-border/70 bg-muted/30',
-        )}
-      >
-        {failed ? (
-          <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] leading-relaxed text-rose-600">{message.text}</p>
-        ) : (
-          <AdviceBody text={message.text} />
-        )}
-        {message.brief && (
-          <BriefCard
-            brief={message.brief}
-            t={t}
-            applied={appliedBriefId === message.id}
-            onApply={() => onApplyBrief(message)}
-          />
-        )}
-      </div>
-      {actionsEnabled && !failed && (
+      <div className="flex min-w-0 max-w-[86%] flex-col">
         <div
           className={cn(
-            'absolute z-10 flex items-center gap-0.5 rounded-md border border-border/70 bg-background px-0.5 py-0.5 opacity-0 shadow-sm transition-opacity group-hover:opacity-100',
-            isUser ? '-top-1.5 right-9' : '-top-1.5 left-9',
+            // min-w-0 (on the column wrapper) + overflow-hidden keep the
+            // automatic flex minimum from blowing the bubble wider than the
+            // thread in narrow windows.
+            'overflow-hidden rounded-lg border px-2.5 py-1.5',
+            isUser
+              ? 'border-primary/25 bg-primary/[0.07]'
+              : failed
+                ? 'border-rose-500/30 bg-rose-500/5'
+                : 'border-border/70 bg-muted/30',
           )}
-          data-supervisor-advice-actions="true"
         >
-          {isUser ? (
+          {failed ? (
+            <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] leading-relaxed text-rose-600">{message.text}</p>
+          ) : message.brief ? (
+            // 执行计划消息：卡片已完整承载计划内容，正文（模型原始输出）不再
+            // 重复渲染，只显示下面的执行计划卡片。流式期间 brief 尚未解析，
+            // 仍走 AdviceBody 展示生成进度。
+            null
+          ) : (
+            <AdviceBody text={message.text} />
+          )}
+          {message.brief && (
+            <BriefCard
+              brief={message.brief}
+              t={t}
+              applied={appliedBriefId === message.id}
+              onApply={() => onApplyBrief(message)}
+            />
+          )}
+        </div>
+        {/* Hover actions — in-flow row under the bubble.
+            User messages (2026-11-23): main-chat style — timestamp + icon-only
+            buttons, right-aligned under the bubble edge.
+            Assistant messages: 「分支」 leads, 「复制」「添加到对话」 follow inline. */}
+        {actionsEnabled && !failed && (isUser ? (
+          <div
+            className="flex items-center justify-end gap-0.5 py-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+            data-supervisor-advice-actions="true"
+          >
+            <span className="mr-1 select-none text-[10px] leading-4 tabular-nums text-muted-foreground/45">
+              {new Date(message.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </span>
+            <button
+              type="button"
+              onClick={copyMessageText}
+              title={copied ? t('supervisor.side.adviceMsgCopied') : t('supervisor.side.adviceMsgCopy')}
+              aria-label={copied ? t('supervisor.side.adviceMsgCopied') : t('supervisor.side.adviceMsgCopy')}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
+              data-supervisor-advice-copy="true"
+            >
+              {copied ? <Check size={12} /> : <Copy size={12} className="ti-blue" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuote(message.text)}
+              title={t('supervisor.side.adviceMsgQuote')}
+              aria-label={t('supervisor.side.adviceMsgQuote')}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
+              data-supervisor-advice-quote-msg="true"
+            >
+              <Quote size={12} className="ti-cyan" />
+            </button>
             <button
               type="button"
               onClick={() => onEdit(message)}
               title={t('supervisor.side.adviceMsgEdit')}
-              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+              aria-label={t('supervisor.side.adviceMsgEdit')}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
               data-supervisor-advice-edit="true"
             >
-              <Pencil size={10} />
-              {t('supervisor.side.adviceMsgEdit')}
+              <Pencil size={12} className="ti-rose" />
             </button>
-          ) : (
+          </div>
+        ) : (
+          <div
+            className="flex items-center gap-1 py-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+            data-supervisor-advice-actions="true"
+          >
             <button
               type="button"
               onClick={() => onBranch(message)}
               title={t('supervisor.side.adviceMsgBranch')}
-              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
               data-supervisor-advice-branch="true"
             >
-              <GitBranch size={10} />
+              <GitBranch size={11} />
               {t('supervisor.side.adviceMsgBranch')}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onQuote(message.text)}
-            title={t('supervisor.side.adviceMsgQuote')}
-            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
-            data-supervisor-advice-quote-msg="true"
-          >
-            <Quote size={10} />
-            {t('supervisor.side.adviceMsgQuote')}
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              onClick={copyMessageText}
+              title={t('supervisor.side.adviceMsgCopy')}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
+              data-supervisor-advice-copy="true"
+            >
+              <Copy size={11} className="ti-blue" />
+              {copied ? t('supervisor.side.adviceMsgCopied') : t('supervisor.side.adviceMsgCopy')}
+            </button>
+            <button
+              type="button"
+              onClick={() => onQuote(message.text)}
+              title={t('supervisor.side.adviceMsgQuote')}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
+              data-supervisor-advice-quote-msg="true"
+            >
+              <Quote size={11} className="ti-cyan" />
+              {t('supervisor.side.adviceMsgQuote')}
+            </button>
+          </div>
+        ))}
+      </div>
       {isUser && (
         <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
           <UserRound size={13} />
@@ -353,6 +414,10 @@ const MessageRow: React.FC<{
 const QUOTE_MIN_CHARS = 2;
 /** One drag must not smuggle a whole wall of text into the next turn. */
 const QUOTE_MAX_CHARS = 1500;
+
+/** 进入研讨 seed cap: run summaries run longer than selection quotes, so the
+ * hand-off gets a roomier ceiling before clipping. */
+const SEED_MAX_CHARS = 8000;
 
 interface QuoteSelection {
   text: string;
@@ -432,11 +497,11 @@ const AdviceQuoteBubble: React.FC<{
         window.getSelection()?.removeAllRanges();
       }}
       style={{ top: openAbove ? selection.top - 30 : selection.bottom + 6, left }}
-      className="fixed z-[90] inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-popover px-1.5 py-1 text-[10px] font-semibold text-violet-600 shadow-lg transition-colors hover:bg-violet-500/10"
+      className="fixed z-[90] inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-popover px-1.5 py-1 text-[10px] font-medium text-violet-600 transition-colors hover:bg-violet-500/10"
       title={t('supervisor.side.adviceQuoteHint')}
       data-supervisor-advice-quote-add="true"
     >
-      <Quote size={10} />
+      <Quote size={10} className="ti-cyan" />
       {t('supervisor.side.adviceQuoteAdd')}
     </button>,
     document.body,
@@ -600,6 +665,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
   onModelChange = () => {},
   onBack,
   onApplyBrief,
+  seedDraft = null,
 }) => {
   const thread = useSupervisorAdviceSnapshot();
   const [draft, setDraft] = useState('');
@@ -838,6 +904,25 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
     caretToEndRef.current = true;
   }, [t]);
 
+  /** 进入研讨: quote the externally seeded context (run summary etc.) into the
+   * composer. Fired on nonce change — including right after mount, since the
+   * panel remounts when the advice view opens. */
+  const seedNonceRef = useRef(0);
+  useEffect(() => {
+    const text = seedDraft?.text?.trim();
+    if (!seedDraft || !text) return;
+    if (seedDraft.nonce === seedNonceRef.current) return;
+    seedNonceRef.current = seedDraft.nonce;
+    const clipped = text.length > SEED_MAX_CHARS ? `${text.slice(0, SEED_MAX_CHARS)}…` : text;
+    const quoted = clipped
+      .split('\n')
+      .map((line) => (line.trim() ? `> ${line}` : '>'))
+      .join('\n');
+    const block = `${t('supervisor.side.adviceQuoteLabel')}：\n${quoted}`;
+    setDraft((prev) => (prev.trim() ? `${block}\n\n${prev}` : `${block}\n\n`));
+    caretToEndRef.current = true;
+  }, [seedDraft?.nonce, seedDraft, t]);
+
   /** 编辑已发送指令: prefill the composer with the original text; nothing is
    * truncated until the user actually sends (banner + cancel = safe). */
   const handleEditMessage = useCallback((message: AdviceMessage) => {
@@ -921,7 +1006,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-0.5 rounded-md border border-border px-1.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent"
+          className="inline-flex items-center gap-0.5 rounded-md border border-border px-1.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent/15"
           data-supervisor-advice-back="true"
         >
           <ChevronLeft size={12} />
@@ -940,7 +1025,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
               onClick={() => setBranchMenuOpen((open) => !open)}
               disabled={streaming}
               title={t('supervisor.side.adviceBranchSwitchHint')}
-              className="inline-flex items-center gap-0.5 rounded-md border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-accent disabled:opacity-50"
+              className="inline-flex items-center gap-0.5 rounded-md border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-accent/15 disabled:opacity-50"
               data-supervisor-advice-branch-switch="true"
             >
               <GitBranch size={10} />
@@ -959,7 +1044,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
                       handleSwitchBranch(null);
                       setBranchMenuOpen(false);
                     }}
-                    className="flex w-full items-center gap-1 px-2 py-1 text-left text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="flex w-full items-center gap-1 px-2 py-1 text-left text-[11px] text-muted-foreground hover:bg-accent/15 hover:text-foreground"
                   >
                     {t('supervisor.side.adviceBranchMain')}
                   </button>
@@ -972,7 +1057,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
                       handleSwitchBranch(branch.id);
                       setBranchMenuOpen(false);
                     }}
-                    className="flex w-full items-center gap-1 px-2 py-1 text-left text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="flex w-full items-center gap-1 px-2 py-1 text-left text-[11px] text-muted-foreground hover:bg-accent/15 hover:text-foreground"
                   >
                     <GitBranch size={10} />
                     {branch.label}
@@ -990,12 +1075,12 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
               'inline-flex items-center gap-1 rounded-md border px-1.5 py-1 text-[11px] font-medium',
               promptOpen
                 ? 'border-primary/40 bg-primary/10 text-primary'
-                : 'border-border text-muted-foreground hover:bg-accent',
+                : 'border-border text-muted-foreground hover:bg-accent/15',
             )}
             title={t('supervisor.side.advicePromptTitle')}
             data-supervisor-advice-prompt-toggle="true"
           >
-            <Settings2 size={11} />
+            <Settings2 size={11} className="ti-amber" />
             {t('supervisor.side.advicePrompt')}
             {customPrompt && <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />}
           </button>
@@ -1007,21 +1092,22 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
               'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold disabled:opacity-50',
               thread.brief
                 ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20'
-                : 'border-border text-muted-foreground hover:bg-accent',
+                : 'border-border text-muted-foreground hover:bg-accent/15',
             )}
+            title={t('supervisor.side.adviceBriefTitle')}
             data-supervisor-advice-brief-generate="true"
           >
-            {briefBusy ? <Loader2 size={11} className="animate-spin" /> : <FileText size={11} />}
+            {briefBusy ? <Loader2 size={11} className="animate-spin" /> : <FileText size={11} className="ti-amber" />}
             {thread.brief ? t('supervisor.side.adviceBriefBadge') : t('supervisor.side.adviceBrief')}
           </button>
           <button
             type="button"
             onClick={handleClear}
             disabled={streaming || visibleMessages.length === 0}
-            className="inline-flex items-center gap-1 rounded-md border border-border px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-md border border-border px-1.5 py-1 text-[11px] text-muted-foreground hover:bg-accent/15 disabled:opacity-40"
             data-supervisor-advice-clear="true"
           >
-            <Eraser size={11} />
+            <Eraser size={11} className="ti-rose" />
             {t('supervisor.side.adviceClear')}
           </button>
         </div>
@@ -1031,7 +1117,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
         <div className="border-b border-border/50 bg-muted/[0.05] px-2 py-1.5" data-supervisor-advice-prompt="true">
           <div className="mb-1 flex items-center justify-between gap-2">
             <span className="flex items-center gap-1 text-[10px] font-semibold text-foreground">
-              <Settings2 size={10} className="text-primary" />
+              <Settings2 size={10} className="text-primary ti-amber" />
               {t('supervisor.side.advicePromptTitle')}
             </span>
             <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground/70">
@@ -1063,10 +1149,10 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
               type="button"
               onClick={handleResetPrompt}
               disabled={!customPrompt && !promptDraft.trim()}
-              className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent/15 disabled:opacity-40"
               data-supervisor-advice-prompt-reset="true"
             >
-              <Eraser size={10} />
+              <Eraser size={10} className="ti-rose" />
               {t('supervisor.side.advicePromptClear')}
             </button>
             {customPrompt && (
@@ -1151,7 +1237,7 @@ export const SupervisorAdvicePanel: React.FC<SupervisorAdvicePanelProps> = ({
                 className="mb-1 flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-600"
                 data-supervisor-advice-edit-banner="true"
               >
-                <Pencil size={10} className="shrink-0" />
+                <Pencil size={10} className="shrink-0 ti-rose" />
                 <span className="min-w-0 flex-1 truncate">{t('supervisor.side.adviceEditHint')}</span>
                 <button
                   type="button"

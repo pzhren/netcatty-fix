@@ -219,6 +219,7 @@ const SettingsAITabContainer: React.FC = () => {
                 addProvider={aiState.addProvider}
                 updateProvider={aiState.updateProvider}
                 removeProvider={aiState.removeProvider}
+                setProviders={aiState.setProviders}
                 activeProviderId={aiState.activeProviderId}
                 setActiveProviderId={aiState.setActiveProviderId}
                 activeModelId={aiState.activeModelId}
@@ -316,7 +317,7 @@ const SettingsSyncTabWithVault: React.FC<{ onSettingsApplied?: () => void }> = (
     );
 };
 
-const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLockState; hideClose?: boolean }> = ({ settings, appLock, hideClose }) => {
+const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLockState; hideClose?: boolean; fillViewport?: boolean }> = ({ settings, appLock, hideClose, fillViewport }) => {
     const { t } = useI18n();
     const { request, clearFocus, openSearch } = useSettingsFocus();
     const { notifyRendererReady, closeSettingsWindow, onWindowCommandCloseRequested } = useWindowControls();
@@ -429,17 +430,25 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
 
     return (
         <>
-        <div className="settings-window h-screen flex flex-col bg-background text-foreground font-sans">
+        {/* In the in-app overlay the parent is a fixed box with a resolved
+            height (top + bottom), so h-full makes the scroll pane fit exactly.
+            h-screen would overflow that box and get its bottom padding clipped
+            by overflow-hidden — the "text glued to the window bottom" issue.
+            The standalone settings window has no sized ancestor, so it keeps
+            h-screen. */}
+        <div className={`settings-window flex flex-col bg-background text-foreground font-sans ${fillViewport ? 'h-full' : 'h-screen'}`}>
             <div className="shrink-0 border-b border-border app-drag">
                 <div className="flex items-center justify-between px-4 pt-3">
                     {isMac && <div className="h-6" />}
                 </div>
                 <div className="flex items-center justify-between px-4 py-2">
                     <h1 className="text-lg font-semibold">{t("settings.title")}</h1>
-                    {!isMac && !hideClose && (
+                    {/* fillViewport marks the in-app settings overlay: it has no
+                        OS titlebar, so the ✕ must always render there regardless
+                        of platform (the gear still toggles it as before). */}
+                    {((!isMac && !hideClose) || fillViewport) ? (
                         // No tooltip: on Windows the primary-colored tooltip sits in a
                         // drag titlebar region, can stick open, and blocks the real X.
-                        // hideClose: the in-app overlay closes via the settings gear toggle.
                         <button
                             type="button"
                             onClick={handleClose}
@@ -448,7 +457,7 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                         >
                             <X size={16} />
                         </button>
-                    )}
+                    ) : null}
                 </div>
             </div>
 
@@ -719,15 +728,18 @@ export default function SettingsPage({
     settings,
     appLock,
     hideClose,
+    fillViewport,
 }: {
     settings: SettingsState;
     appLock: AppLockState;
     hideClose?: boolean;
+    /** Rendered inside a sized in-app overlay: use h-full instead of h-screen. */
+    fillViewport?: boolean;
 }) {
     return (
         <I18nProvider locale={settings.uiLanguage}>
             <SettingsFocusProvider>
-                <SettingsPageContent settings={settings} appLock={appLock} hideClose={hideClose} />
+                <SettingsPageContent settings={settings} appLock={appLock} hideClose={hideClose} fillViewport={fillViewport} />
             </SettingsFocusProvider>
         </I18nProvider>
     );

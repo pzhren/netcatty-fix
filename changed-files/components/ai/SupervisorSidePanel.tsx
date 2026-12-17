@@ -15,8 +15,10 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, ChevronDown, CircleStop, Copy, Eraser, Gauge, History, Info, MessagesSquare, OctagonX, Pause, Play, RefreshCw, Settings2, ShieldCheck, Sparkles, Zap } from 'lucide-react';
+import { Activity, ChevronDown, CircleStop, Copy, Eraser, Gauge, History, Info, MessagesSquare, OctagonX, Pause, Play, RefreshCw, Settings2, ShieldCheck, Zap } from 'lucide-react';
 import type { AISession } from '../../infrastructure/ai/types';
+import type { ExternalAgentConfig } from '../../infrastructure/ai/types';
+import MultiAgentCollaborationSettings from '../settings/tabs/ai/MultiAgentCollaborationSettings';
 import { useAISessionsStore } from '../../application/state/aiSessionsStore';
 import { useSupervisorSession, supervisorActions, getSupervisorRunSummarizer, useSupervisorRunSummary, useSupervisorRunSummaryHistory, selectSupervisorRunSummaryRecord, setSupervisorRunSummaryRecord, clearSupervisorRunSummaryRecord, clearSupervisorRunSummaries, getSupervisorRunSummaryRecord, type SupervisorRunSummaryRecord } from '../../application/state/supervisorSessionStore';
 import type { SupervisorRunSummaryInput } from '../../application/state/supervisorSessionStore';
@@ -34,7 +36,6 @@ import { cn } from '../../lib/utils';
 import { LazyMessageResponse } from '../ai-elements/LazyMessageResponse';
 import { SupervisorTranscript } from './SupervisorTranscript';
 import { SupervisorExecutionDetails } from './SupervisorExecutionDetails';
-import { SupervisorModelPoolCombobox } from './SupervisorModelPoolCombobox';
 import type { SupervisorTaskModel } from '../../infrastructure/ai/supervisorTypes';
 import type {
   SupervisorModelPoolEntry,
@@ -76,6 +77,8 @@ interface SupervisorSidePanelProps {
   taskAgentId?: string;
   /** Returns the active session, or creates one from the current draft. */
   onEnsureSession: () => AISession | null;
+  /** Discovered external CLI agents — feeds the multi-agent squad editor. */
+  externalAgents: ExternalAgentConfig[];
 }
 
 const STATUS_TONE: Record<string, string> = {
@@ -159,7 +162,7 @@ const SupervisorSummaryPromptEditor: React.FC<{
           type="button"
           onClick={handleClear}
           disabled={!draft.trim() && !saved}
-          className="inline-flex items-center rounded border border-border px-2 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+          className="inline-flex items-center rounded border border-border px-2 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/15 disabled:opacity-40"
         >
           {t('supervisor.runSummaryPromptClear')}
         </button>
@@ -186,7 +189,9 @@ const SupervisorRunSummaryCard: React.FC<{
   history: ReadonlyArray<{ key: number; text: string; error: string | null }>;
   onSelectHistory: (key: number) => void;
   onRegenerate: () => void;
-}> = ({ t, summary, generating, meta, stopReason, history, onSelectHistory, onRegenerate }) => {
+  /** 进入研讨: hand the summary text to the advice room as seed context. */
+  onDiscuss: (text: string) => void;
+}> = ({ t, summary, generating, meta, stopReason, history, onSelectHistory, onRegenerate, onDiscuss }) => {
   const [expanded, setExpanded] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   // Auto-expand once when a fresh summary finishes streaming in — but NOT on
@@ -210,7 +215,7 @@ const SupervisorRunSummaryCard: React.FC<{
   >
     <div className="flex items-center gap-1.5">
       <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/15 text-sky-600">
-        <Activity size={11} />
+        <Activity size={11} className="ti-cyan" />
       </span>
       <button
         type="button"
@@ -222,19 +227,19 @@ const SupervisorRunSummaryCard: React.FC<{
       >
         <span className="text-[11px] font-semibold text-sky-600">{t('supervisor.runSummaryTitle')}</span>
         <span className="min-w-0 truncate text-[10px] tabular-nums text-muted-foreground/80" title={meta}>{meta}</span>
-        {generating && <Activity size={10} className="shrink-0 animate-pulse text-sky-500" />}
+        {generating && <Activity size={10} className="shrink-0 animate-pulse text-sky-500 ti-cyan" />}
       </button>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {history.length > 0 && (
           <button
             type="button"
             onClick={() => setHistoryOpen((open) => !open)}
-            className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
+            className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/15"
             data-supervisor-run-summary-history="true"
             aria-label={t('supervisor.runSummaryHistory')}
             title={t('supervisor.runSummaryHistory')}
           >
-            <History size={10} />
+            <History size={10} className="ti-amber" />
             {history.length}
           </button>
         )}
@@ -245,17 +250,29 @@ const SupervisorRunSummaryCard: React.FC<{
             if (summary.text.trim()) toast.success(t('supervisor.runSummaryCopied'));
           }}
           disabled={!summary.text.trim()}
-          className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+          className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/15 disabled:opacity-40"
           data-supervisor-run-summary-copy="true"
         >
-          <Copy size={10} />
+          <Copy size={10} className="ti-blue" />
           {t('supervisor.runSummaryCopy')}
+        </button>
+        <button
+          type="button"
+          onClick={() => onDiscuss(summary.text)}
+          disabled={!summary.text.trim()}
+          className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/15 disabled:opacity-40"
+          data-supervisor-run-summary-discuss="true"
+          aria-label={t('supervisor.runSummaryDiscuss')}
+          title={t('supervisor.runSummaryDiscuss')}
+        >
+          <MessagesSquare size={10} className="ti-purple" />
+          {t('supervisor.runSummaryDiscuss')}
         </button>
         <button
           type="button"
           onClick={onRegenerate}
           disabled={generating}
-          className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+          className="inline-flex items-center gap-0.5 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/15 disabled:opacity-40"
           data-supervisor-run-summary-retry="true"
         >
           <RefreshCw size={10} className={cn(generating && 'animate-spin')} />
@@ -264,7 +281,7 @@ const SupervisorRunSummaryCard: React.FC<{
         <button
           type="button"
           onClick={() => setExpanded((open) => !open)}
-          className="inline-flex items-center rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent"
+          className="inline-flex items-center rounded border border-border px-1 py-0.5 text-[10px] text-muted-foreground hover:bg-accent/15"
           data-supervisor-run-summary-chevron="true"
           aria-label={t('supervisor.runSummaryToggle')}
         >
@@ -283,7 +300,7 @@ const SupervisorRunSummaryCard: React.FC<{
             type="button"
             onClick={() => { onSelectHistory(entry.key); setExpanded(true); setHistoryOpen(false); }}
             className={cn(
-              'flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-[10px] hover:bg-accent',
+              'flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-[10px] hover:bg-accent/15',
               entry.key === summary.key ? 'text-sky-600' : 'text-muted-foreground',
             )}
             data-supervisor-run-summary-history-item={String(entry.key)}
@@ -311,7 +328,7 @@ const SupervisorRunSummaryCard: React.FC<{
           </div>
         ) : (
           <p className="flex items-center gap-1.5 px-1 text-[10px] text-muted-foreground" data-supervisor-run-summary-generating="true">
-            <Activity size={11} className="animate-pulse" />
+            <Activity size={11} className="animate-pulse ti-cyan" />
             {t('supervisor.runSummaryGenerating')}
           </p>
         )}
@@ -328,10 +345,14 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
   onSupervisorModelChange,
   modelPool,
   taskModel,
-  onTaskModelChange,
-  taskModelFallback,
+  // NOTE: `onTaskModelChange` / `taskModelFallback` are intentionally not
+  // destructured anymore — the standalone brain/task model pickers were
+  // removed from the settings block (2026-12-02 user request: model config
+  // lives in the multi-agent squad editor). The persisted taskModel override
+  // still flows into start/continue; props stay in the interface for compat.
   taskAgentId,
   onEnsureSession,
+  externalAgents,
 }) => {
   const state = useSupervisorSession();
   const { sessions: sessionSnapshots } = useAISessionsStore();
@@ -355,10 +376,24 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
   // Settings stay collapsed by default and are purely user-controlled — the
   // transcript plus the bottom composer are the primary surfaces.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Deterministic guard rails stay fully wired, but the four numeric inputs are
+  // advanced tuning: keep them behind a single collapsed row by default.
+  const [guardsOpen, setGuardsOpen] = useState(false);
   // 研讨室: a separate conversation with the supervisor about the work itself
   // (idea / experiment design), whose distilled brief feeds the next run.
   const [adviceOpen, setAdviceOpen] = useState(false);
   const adviceThread = useSupervisorAdviceSnapshot();
+  /** 进入研讨: summary text queued to seed the advice composer. `nonce` makes
+   * repeated clicks (even identical text) re-inject. */
+  const [adviceSeed, setAdviceSeed] = useState<{ text: string; nonce: number } | null>(null);
+  const adviceSeedNonceRef = useRef(0);
+  const handleDiscussSummary = useCallback((text: string) => {
+    const clipped = text.trim();
+    if (!clipped) return;
+    adviceSeedNonceRef.current += 1;
+    setAdviceSeed({ text: clipped, nonce: adviceSeedNonceRef.current });
+    setAdviceOpen(true);
+  }, []);
 
   // Drop echoes the authoritative transcript already contains (same text).
   useEffect(() => {
@@ -405,8 +440,19 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
   const running = state.status === 'running' && !state.halted;
   const runningHere = running && !!session && state.targetSessionId === session.id;
   const runningElsewhere = running && (!session || state.targetSessionId !== session.id);
+  // 会话隔离（2026-12-10 用户要求）：自主模式的运行态是全局单实例，
+  // 但侧边栏挂在「某一个」会话上，只能控制属于本会话的运行。全局 `running`
+  // 只用于显示“有任务在跑”的状态徽标；任何会作用于运行任务的操作
+  // （插队 / 打断 / 暂停 / 停止）以及 composer 模式，都必须用 `runningHere`
+  // 判定，否则切到别的会话时会把指令/操作串到那个正在跑的会话（截图 bug）。
+  const controlsHere = runningHere;
+  // 运行对话只属于目标会话：当前 tab 不是监管目标（或没有会话）时，
+  // 运行轨迹 / 执行详情 / 运行总结一律不显示，避免在别的服务器侧边栏
+  // 重复渲染整场自主模式对话（2026-11-18 用户要求）。
+  const transcriptHere = !state.targetSessionId
+    || (!!session && session.id === state.targetSessionId);
   const canStop = runningHere;
-  const canPause = running;
+  const canPause = controlsHere;
   const completedRounds = state.rounds.filter((round) => !!round.completedAt).length;
 
   // Budget usage — a live clock only while running; after the run the frozen
@@ -511,7 +557,9 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
     && !!state.targetSessionId
     && (!session || session.id === state.targetSessionId);
 
-  const composerMode: ComposerMode = running ? 'queue' : runEndedHere ? 'continue' : 'start';
+  // 只有运行属于本会话时才进入插队模式；运行Elsewhere 时本会话是独立的
+  // 新对话，composer 保持 start，不会把指令发到别的会话的 run。
+  const composerMode: ComposerMode = runningHere ? 'queue' : runEndedHere ? 'continue' : 'start';
 
   // Supervisor brain model — picked straight from the shared model pool; the
   // pool entry carries its own backend, so no provider dropdown is needed.
@@ -560,16 +608,6 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
     ?? taskAgentId
     ?? 'catty';
   const externalTaskAgent = effectiveTaskAgentId !== 'catty';
-  const taskModelIdValue = taskModel?.modelId || '';
-  const taskModelFallbackLabel = taskModelFallback || '';
-  // While a run is active, its persisted override wins over the draft settings.
-  const summaryTaskModelId = (running ? state.taskModel?.modelId : taskModel?.modelId)
-    || (runningHere ? taskModelFallbackLabel : !running ? taskModelFallbackLabel : '');
-  const summaryTaskEntry = summaryTaskModelId
-    ? modelPool.find((item) => item.modelId === summaryTaskModelId) : null;
-  const summaryTaskLabel = decorateModelLabel(summaryTaskEntry, summaryTaskModelId || '—');
-  const selectedTaskEntry = taskModelIdValue
-    ? modelPool.find((item) => item.modelId === taskModelIdValue) : null;
 
   // Task model — same shared pool: a pool entry carries its backend, so the
   // dispatch override gets the right provider without a separate picker.
@@ -580,34 +618,6 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
       ? { providerId: choice.providerId, modelId: choice.modelId }
       : { modelId: choice.modelId };
   }, [externalTaskAgent]);
-
-  /**
-   * Changing the task model while a run is active updates the authoritative
-   * run state as well as the draft. The coordinator reads state.taskModel on
-   * every dispatch, so the new model applies from the next round; the round
-   * already in flight keeps the model it was launched with.
-   */
-  const applyTaskModel = useCallback((choice: SupervisorTaskModelChoice | null) => {
-    onTaskModelChange(choice);
-    if (!running) return;
-    void supervisorActions.updateTaskModel(buildTaskModelPayload(choice))
-      .then(() => toast.success(t('supervisor.toast.taskModelUpdated')))
-      .catch((err) => {
-        toast.error(t('supervisor.toast.failed'));
-        console.warn('[Supervisor] task model update failed:', err);
-      });
-  }, [onTaskModelChange, running, buildTaskModelPayload, t]);
-
-  const handleTaskModelIdChange = useCallback((modelId: string) => {
-    const entry = modelPool.find((item) => item.modelId === modelId);
-    if (entry && entry.backend.kind === 'provider') {
-      applyTaskModel({ providerId: entry.backend.providerId, modelId: entry.modelId });
-      return;
-    }
-    // External CLI entries authenticate themselves; free-text ids fall back to
-    // the agent's own provider selection.
-    applyTaskModel({ providerId: '', modelId });
-  }, [modelPool, applyTaskModel]);
 
   // Live budget tuning while this run is active. The full monitor page exposes
   // the same action; the side panel previously offered no way to apply edits,
@@ -767,6 +777,8 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
     if (composerMode === 'queue') {
       // Mid-run: queue the instruction ahead of pending tasks (插队). Echo the
       // exact note text main writes so the reconciliation matches it.
+      // 会话隔离二次防线：插队只针对本会话的运行，绝不把指令串给别的会话。
+      if (!runningHere) return;
       const echoId = pushPendingEcho(`用户插队指令：${text}`);
       if (queueSupervisorUserInstruction(text)) setDraft('');
       else dropPendingEcho(echoId);
@@ -777,18 +789,19 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
       return;
     }
     void handleStart();
-  }, [draft, busy, composerMode, handleContinue, handleStart, pushPendingEcho, dropPendingEcho]);
+  }, [draft, busy, composerMode, runningHere, handleContinue, handleStart, pushPendingEcho, dropPendingEcho]);
 
   const handleInterruptSend = useCallback(() => {
     const text = draft.trim();
-    if (!text || busy || !running) return;
+    // 会话隔离：只能打断属于本会话的运行，绝不打断别的会话的任务。
+    if (!text || busy || !runningHere) return;
     const echoId = pushPendingEcho(`用户打断：中止当前轮并下发新指令：${text}`);
     if (requestSupervisorInterrupt(text)) setDraft('');
     else {
       dropPendingEcho(echoId);
       toast.error(t('supervisor.toast.notRunning'));
     }
-  }, [draft, busy, running, pushPendingEcho, dropPendingEcho, t]);
+  }, [draft, busy, runningHere, pushPendingEcho, dropPendingEcho, t]);
 
   const composerDisabled = busy;
   const composerSendDisabled = composerDisabled || !draft.trim();
@@ -816,6 +829,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
         onModelChange={handleAdviceModelChange}
         onBack={() => setAdviceOpen(false)}
         onApplyBrief={handleApplyAdviceBrief}
+        seedDraft={adviceSeed}
       />
     );
   }
@@ -868,7 +882,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
               'inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium',
               savedSummaryPrompt
                 ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20'
-                : 'border-border text-muted-foreground hover:bg-accent',
+                : 'border-border text-muted-foreground hover:bg-accent/15',
               summaryPromptOpen && 'ring-1 ring-primary/40',
             )}
             data-supervisor-summary-prompt="true"
@@ -889,7 +903,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
             data-supervisor-advice-open="true"
             data-supervisor-advice-has-brief={adviceThread.brief ? 'true' : 'false'}
           >
-            <MessagesSquare size={12} />
+            <MessagesSquare size={12} className="ti-purple" />
             {t('supervisor.side.advice')}
             {adviceThread.brief && (
               <span className="ml-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
@@ -911,7 +925,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
             type="button"
             onClick={handleClear}
             disabled={busy || state.status === 'idle'}
-            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-accent/15 disabled:opacity-50"
             data-supervisor-clear="true"
           >
             <Eraser size={12} />
@@ -939,13 +953,14 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-1.5 pt-2">
         {runningElsewhere && (
           <p className="mb-2 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-600" data-supervisor-busy-elsewhere="true">
-            {t('supervisor.side.busyElsewhere')}
+            {t('supervisor.side.busyElsewhere', { target: state.targetLabel || t('supervisor.side.busyElsewhereFallback') })}
           </p>
         )}
 
         {/* 运行总结: auto-generated debrief once the run reaches a terminal
-            status (completed / stopped / budget exhausted / stalled / loop). */}
-        {runSummary && (
+            status (completed / stopped / budget exhausted / stalled / loop).
+            只在目标会话的侧边栏显示（同 transcriptHere）。 */}
+        {transcriptHere && runSummary && (
           <div className="mb-2">
             <SupervisorRunSummaryCard
               t={t}
@@ -960,6 +975,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
               ].filter(Boolean).join(' · ')}
               stopReason={state.stopReason}
               onRegenerate={() => generateRunSummary(runSummary.key, { force: true })}
+              onDiscuss={handleDiscussSummary}
             />
           </div>
         )}
@@ -986,7 +1002,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
           <button
             type="button"
             onClick={() => setSettingsOpen((open) => !open)}
-            className="flex w-full items-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-muted-foreground hover:bg-accent/40"
+            className="flex w-full items-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-muted-foreground hover:bg-accent/15/40"
             data-supervisor-settings-toggle="true"
           >
             <ChevronDown
@@ -994,154 +1010,107 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
               className={cn('shrink-0 transition-transform', !settingsOpen && '-rotate-90')}
             />
             {t('supervisor.side.settings')}
-            {!settingsOpen && (
-              <span className="ml-auto flex min-w-0 max-w-[70%] flex-col items-end gap-0.5 text-[10px] font-normal text-muted-foreground/70">
-                <span className="max-w-full truncate" title={brainModelLabel || '—'}>{t('supervisor.side.brainModel')}: {brainModelLabel || '—'}</span>
-                <span className="max-w-full truncate" title={summaryTaskLabel}>{t('supervisor.side.taskModel')}: {summaryTaskLabel}</span>
-              </span>
-            )}
           </button>
           {settingsOpen && (
-            <div className="flex flex-col gap-2.5 border-t border-border/40 px-2 py-2" data-supervisor-settings-body="true">
+            <div className="flex flex-col gap-1.5 border-t border-border/40 px-2 py-1.5" data-supervisor-settings-body="true">
         <label className="block text-[11px] text-muted-foreground">
           {t('supervisor.tasksOptional')}
           <textarea
             value={plan}
             onChange={(event) => setPlan(event.target.value)}
             placeholder={t('supervisor.tasksPlaceholderThink')}
-            rows={3}
+            rows={2}
             disabled={runningHere}
-            className="mt-1 w-full resize-y rounded-md border border-border bg-background px-2 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary/50 disabled:opacity-60"
+            className="mt-0.5 w-full resize-y rounded-md border border-border bg-background px-2 py-1 text-xs leading-relaxed text-foreground outline-none focus:border-primary/50 disabled:opacity-60"
             data-supervisor-plan="true"
           />
         </label>
 
-        {/* Supervisor brain model — picked straight from the shared pool; the
-            pool entry carries its own backend ("model · vendor"), so the
-            provider dropdown is gone for good. */}
-        <div className="rounded-md border border-border/70 px-2 py-1.5" data-supervisor-brain-model="true">
-          <div className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-            <Sparkles size={11} className="text-violet-500" />
-            {t('supervisor.side.brainModel')}
-          </div>
-          <div className="mt-1 flex gap-1.5">
-            <SupervisorModelPoolCombobox
-              t={t}
-              value={supervisorModel?.modelId || ''}
-              pool={modelPool}
-              disabled={runningHere}
-              placeholder="model-id"
-              onChange={handleBrainModelChange}
-              testId="brain"
-            />
-          </div>
-          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground/80">
-            {supervisorModel?.modelId
-              ? t('supervisor.side.brainModelSelected', { model: brainModelLabel })
-              : t('supervisor.side.brainModelHint')}
-          </p>
-          {brainModelEntry?.routing && (
-            <p className="mt-1 text-[10px] leading-relaxed text-amber-600/90">
-              {t('supervisor.side.routingGroupHint')}
-            </p>
-          )}
-        </div>
-
-        {/* Task agent model — independent of the autonomous-mode selection */}
-        <div className="rounded-md border border-border/70 px-2 py-1.5" data-supervisor-task-model="true">
-          <div className="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
-            <Bot size={11} className="text-sky-500" />
-            <span>{t('supervisor.side.taskModel')}</span>
-            <button
-              type="button"
-              onClick={() => applyTaskModel(null)}
-              disabled={!taskModel}
-              className="ml-auto rounded border border-border px-1.5 py-px text-[10px] font-normal text-muted-foreground hover:bg-accent disabled:opacity-40"
-              data-supervisor-task-model-reset="true"
-            >
-              {t('supervisor.side.taskModelReset')}
-            </button>
-          </div>
-          <div className="mt-1 flex gap-1.5">
-            <SupervisorModelPoolCombobox
-              t={t}
-              value={taskModelIdValue}
-              pool={modelPool}
-              placeholder={taskModelFallbackLabel || 'model-id'}
-              onChange={handleTaskModelIdChange}
-              testId="task"
-            />
-          </div>
-          <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground/80">
-            {taskModel?.modelId
-              ? (running ? t('supervisor.side.taskModelHintLive') : t('supervisor.side.taskModelHint'))
-              : t('supervisor.side.taskModelInherit', { model: taskModelFallbackLabel || '—' })}
-          </p>
-          {selectedTaskEntry?.routing && (
-            <p className="mt-1 text-[10px] leading-relaxed text-amber-600/90">
-              {t('supervisor.side.routingGroupHint')}
-            </p>
-          )}
-        </div>
-
-        {/* Termination budget: rounds / wall clock / stall / errors */}
-        <div className="grid grid-cols-2 gap-1.5" data-supervisor-budget="true">
-          <label className="block text-[11px] text-muted-foreground">
-            {t('supervisor.maxRounds')}
-            <input type="number" min={1} max={50} value={maxRounds}
-              onChange={(event) => setMaxRounds(Number(event.target.value) || 1)}
-              className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
-          </label>
-          <label className="block text-[11px] text-muted-foreground">
-            {t('supervisor.side.timeLimit')}
-            <input type="number" min={1} max={720} value={maxMinutes}
-              onChange={(event) => setMaxMinutes(Number(event.target.value) || 1)}
-              className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
-          </label>
-          <label className="block text-[11px] text-muted-foreground">
-            {t('supervisor.stallLimit')}
-            <input type="number" min={0} max={20} value={stallLimit}
-              onChange={(event) => setStallLimit(Number(event.target.value) || 0)}
-              className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
-          </label>
-          <label className="block text-[11px] text-muted-foreground">
-            {t('supervisor.errorLimit')}
-            <input type="number" min={0} max={20} value={errorLimit}
-              onChange={(event) => setErrorLimit(Number(event.target.value) || 0)}
-              className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
-          </label>
-        </div>
-
-        {/* Live budget tuning: the monitor page has had this since day one, but
-            the side panel used to disable its inputs during a run with no way
-            to apply edits. Apply now calls the same runtime IPC as that page. */}
-        <div className="mt-1.5 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={handleApplyBudget}
-            disabled={!runningHere || busy}
-            data-supervisor-budget-apply="true"
-            className="inline-flex items-center gap-1 rounded bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Zap size={11} className="shrink-0" />
-            {t('supervisor.budgetApply')}
-          </button>
-          <span className="text-[10px] leading-relaxed text-muted-foreground/80">
-            {runningHere ? t('supervisor.budgetHint') : t('supervisor.side.budgetNextRunHint')}
+        {/* Termination budget: rounds / wall clock / stall / errors. These are
+            the only deterministic hard stops for an autonomous run, so the
+            runtime wiring stays untouched — only the tuning UI is collapsed. */}
+        <button
+          type="button"
+          onClick={() => setGuardsOpen((open) => !open)}
+          aria-expanded={guardsOpen}
+          title={t('supervisor.side.guardsSummary', { rounds: String(maxRounds), minutes: String(maxMinutes), stall: String(stallLimit), errors: String(errorLimit) })}
+          data-supervisor-guards-toggle="true"
+          className="flex w-full items-center gap-1 rounded border border-border/60 bg-muted/30 px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/15"
+        >
+          <ChevronDown size={12} className={cn('shrink-0 transition-transform', !guardsOpen && '-rotate-90')} />
+          <span aria-hidden>🛡️</span>
+          {t('supervisor.side.advancedGuards')}
+          <span className="ml-auto min-w-0 truncate text-[10px] font-normal text-muted-foreground/70">
+            {t('supervisor.side.guardsSummary', { rounds: String(maxRounds), minutes: String(maxMinutes), stall: String(stallLimit), errors: String(errorLimit) })}
           </span>
-        </div>
+        </button>
+        {guardsOpen && (
+          <div className="flex flex-col gap-1.5" data-supervisor-guards-body="true">
+            <div className="grid grid-cols-2 gap-1.5" data-supervisor-budget="true">
+              <label className="block text-[11px] text-muted-foreground">
+                {t('supervisor.maxRounds')}
+                <input type="number" min={1} max={50} value={maxRounds}
+                  onChange={(event) => setMaxRounds(Number(event.target.value) || 1)}
+                  className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
+              </label>
+              <label className="block text-[11px] text-muted-foreground">
+                {t('supervisor.side.timeLimit')}
+                <input type="number" min={1} max={720} value={maxMinutes}
+                  onChange={(event) => setMaxMinutes(Number(event.target.value) || 1)}
+                  className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
+              </label>
+              <label className="block text-[11px] text-muted-foreground">
+                {t('supervisor.stallLimit')}
+                <input type="number" min={0} max={20} value={stallLimit}
+                  onChange={(event) => setStallLimit(Number(event.target.value) || 0)}
+                  className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
+              </label>
+              <label className="block text-[11px] text-muted-foreground">
+                {t('supervisor.errorLimit')}
+                <input type="number" min={0} max={20} value={errorLimit}
+                  onChange={(event) => setErrorLimit(Number(event.target.value) || 0)}
+                  className="mt-0.5 h-7 w-full rounded border border-border bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-primary/50" />
+              </label>
+            </div>
+
+            {/* Live budget tuning: the monitor page has had this since day one,
+                but the side panel used to disable its inputs during a run with
+                no way to apply edits. Apply calls the same runtime IPC. */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleApplyBudget}
+                disabled={!runningHere || busy}
+                data-supervisor-budget-apply="true"
+                className="inline-flex items-center gap-1 rounded bg-primary px-2 py-1 text-[10px] font-semibold text-primary-foreground hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Zap size={11} className="shrink-0" />
+                {t('supervisor.budgetApply')}
+              </button>
+              <span className="text-[10px] leading-relaxed text-muted-foreground/80">
+                {runningHere ? t('supervisor.budgetHint') : t('supervisor.side.budgetNextRunHint')}
+              </span>
+            </div>
+          </div>
+        )}
 
         <p className="text-[10px] leading-relaxed text-muted-foreground/80">
           {t('supervisor.side.dispatchHint')}
         </p>
+
+        {/* 多 Agent 编队：在自主模式内直接配置四角色组合、预设与模型，
+            不再需要去设置页（2026-12-02 用户要求迁移）。 */}
+        <MultiAgentCollaborationSettings externalAgents={externalAgents} variant="panel" />
             </div>
           )}
         </div>
 
-        {/* Live supervisor ↔ task Agent transcript (same events as the monitor page) */}
+        {/* Live supervisor ↔ task Agent transcript (same events as the monitor
+            page) — 只在监管目标所在的会话侧边栏渲染。 */}
+        {transcriptHere && (
         <div className="mt-2 flex min-h-[140px] flex-1 flex-col">
           <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold">
-            <Activity size={12} className="text-primary" />
+            <Activity size={12} className="text-primary ti-cyan" />
             {t('supervisor.transcript')}
             <span className="font-normal text-muted-foreground">
               ({t('supervisor.eventCount', { count: String(state.events.length) })})
@@ -1157,9 +1126,10 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
             className="flex-1"
           />
         </div>
+        )}
 
         {/* Tool calls / code execution audit — collapsed by default. */}
-        {session && (
+        {transcriptHere && session && (
           <SupervisorExecutionDetails messages={session.messages} t={t} />
         )}
       </div>
@@ -1187,7 +1157,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
             className="w-full min-w-0 basis-full resize-none rounded-md border border-border bg-background px-2 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary/50 disabled:opacity-60"
             data-supervisor-composer-input={draft}
           />
-          {running && (
+          {controlsHere && (
             <>
               <button
                 type="button"
@@ -1226,7 +1196,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
               {t('supervisor.pause')}
             </button>
           )}
-          {!running && <button
+          {!controlsHere && <button
             type="button"
             onClick={handleComposerSend}
             disabled={composerSendDisabled}

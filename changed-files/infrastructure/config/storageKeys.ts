@@ -13,6 +13,8 @@ export const STORAGE_KEY_COLOR = 'netcatty_color_v1';
 export const STORAGE_KEY_ACCENT_MODE = 'netcatty_accent_mode_v1';
 export const STORAGE_KEY_UI_THEME_LIGHT = 'netcatty_ui_theme_light_v1';
 export const STORAGE_KEY_UI_THEME_DARK = 'netcatty_ui_theme_dark_v1';
+/** JSON array of UI theme preset ids the user removed from the swatch list. */
+export const STORAGE_KEY_HIDDEN_UI_THEMES = 'netcatty_hidden_ui_themes_v1';
 export const STORAGE_KEY_UI_FONT_FAMILY = 'netcatty_ui_font_family_v1';
 export const STORAGE_KEY_SYNC = 'netcatty_sync_v1';
 /** Device-local experimental convergent-sync toggle; never included in SyncPayload settings. */
@@ -23,11 +25,15 @@ export const STORAGE_KEY_TERM_THEME_DARK = 'netcatty_term_theme_dark_v1';
 export const STORAGE_KEY_TERM_THEME_LIGHT = 'netcatty_term_theme_light_v1';
 export const STORAGE_KEY_TERM_FONT_FAMILY = 'netcatty_term_font_family_v1';
 export const STORAGE_KEY_TERM_FONT_SIZE = 'netcatty_term_font_size_v1';
+/** Font size (px) shared by every built-in text editor tab (Monaco + markdown WYSIWYG). */
+export const STORAGE_KEY_TEXT_EDITOR_FONT_SIZE = 'netcatty_text_editor_font_size_v1';
 export const STORAGE_KEY_TERM_SETTINGS = 'netcatty_term_settings_v1';
 export const STORAGE_KEY_HOTKEY_SCHEME = 'netcatty_hotkey_scheme_v1';
 export const STORAGE_KEY_CUSTOM_KEY_BINDINGS = 'netcatty_custom_key_bindings_v1';
 export const STORAGE_KEY_HOTKEY_RECORDING = 'netcatty_hotkey_recording_v1';
 export const STORAGE_KEY_CUSTOM_CSS = 'netcatty_custom_css_v1';
+/** Plan-A colorful toolbar icons toggle (semantic-colored lucide strokes). */
+export const STORAGE_KEY_COLORFUL_TOOLBAR_ICONS = 'netcatty_colorful_toolbar_icons_v1';
 export const STORAGE_KEY_UI_LANGUAGE = 'netcatty_ui_language_v1';
 export const STORAGE_KEY_PORT_FORWARDING = 'netcatty_port_forwarding_v1';
 /** Width (px) shared by port forwarding edit, wizard, and host picker panels. */

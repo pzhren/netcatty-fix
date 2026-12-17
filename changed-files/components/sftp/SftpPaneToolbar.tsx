@@ -719,14 +719,14 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
 
   const itemIcons = useMemo(
     (): Record<SftpToolbarItemId, React.ReactNode> => ({
-      bookmark: <Bookmark size={14} />,
-      goToTerminalCwd: <TerminalSquare size={14} />,
-      locatePathInTerminal: <Terminal size={14} />,
-      followTerminalCwd: <FolderSync size={14} />,
+      bookmark: <Bookmark size={14} className="ti-amber" />,
+      goToTerminalCwd: <TerminalSquare size={14} className="ti-cyan" />,
+      locatePathInTerminal: <Terminal size={14} className="ti-cyan" />,
+      followTerminalCwd: <FolderSync size={14} className="ti-cyan" />,
       copyPath: <ClipboardCopy size={14} />,
-      viewMode: viewMode === "list" ? <List size={14} /> : <ListTree size={14} />,
-      listDensity: <Rows3 size={14} />,
-      filter: <Search size={14} />,
+      viewMode: viewMode === "list" ? <List size={14} className="ti-cyan" /> : <ListTree size={14} className="ti-cyan" />,
+      listDensity: <Rows3 size={14} className="ti-cyan" />,
+      filter: <Search size={14} className="ti-blue" />,
       encoding: <Languages size={14} />,
       newFolder: <FolderPlus size={14} />,
       newFile: <FilePlus size={14} />,
@@ -848,7 +848,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
                 }
               }}
             >
-              <Bookmark size={12} fill={isCurrentPathBookmarked ? "currentColor" : "none"} />
+              <Bookmark size={12} className="ti-amber" fill={isCurrentPathBookmarked ? "currentColor" : "none"} />
             </Button>
           </PopoverTrigger>
         </TooltipTrigger>
@@ -932,7 +932,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
           <Tooltip key={id}>
             <TooltipTrigger asChild>
               <Button variant="ghost" size="icon" className="h-6 w-6" onClick={onGoToTerminalCwd}>
-                <TerminalSquare size={14} />
+                <TerminalSquare size={14} className="ti-cyan" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>{t("sftp.goToTerminalCwd")}</TooltipContent>
@@ -950,7 +950,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
                 aria-label={t("sftp.locatePathInTerminal")}
                 onClick={onLocatePathInTerminal}
               >
-                <Terminal size={14} />
+                <Terminal size={14} className="ti-cyan" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>{t("sftp.locatePathInTerminal")}</TooltipContent>
@@ -969,7 +969,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
                 aria-label={t("sftp.followTerminalCwd")}
                 onClick={onToggleFollowTerminalCwd}
               >
-                <FolderSync size={14} />
+                <FolderSync size={14} className="ti-cyan" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>
@@ -1008,7 +1008,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
                 aria-label={viewModeToggleLabel}
                 onClick={() => onSetViewMode(viewModeToggleTarget.nextViewMode)}
               >
-                {viewMode === "list" ? <List size={14} /> : <ListTree size={14} />}
+                {viewMode === "list" ? <List size={14} className="ti-cyan" /> : <ListTree size={14} className="ti-cyan" />}
               </Button>
             </TooltipTrigger>
             <TooltipContent>{viewModeToggleLabel}</TooltipContent>
@@ -1028,7 +1028,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
                 aria-label={listDensityToggleLabel}
                 onClick={() => onSetListDensity(listDensityToggleTarget)}
               >
-                <Rows3 size={14} />
+                <Rows3 size={14} className="ti-cyan" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>{listDensityToggleLabel}</TooltipContent>
@@ -1044,7 +1044,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
                 className={cn("h-6 w-6", pane.filter && "text-primary")}
                 onClick={handleToggleFilter}
               >
-                <Search size={14} />
+                <Search size={14} className="ti-blue" />
               </Button>
             </TooltipTrigger>
             <TooltipContent>{t("sftp.filter")}</TooltipContent>
@@ -1142,7 +1142,7 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
             className={cn(menuItemClass, followTerminalCwd && "text-primary")}
             onClick={onToggleFollowTerminalCwd}
           >
-            <FolderSync size={14} className="shrink-0" />
+            <FolderSync size={14} className="shrink-0 ti-cyan" />
             {followTerminalCwd
               ? t("sftp.followTerminalCwd.disable")
               : t("sftp.followTerminalCwd.enable")}
@@ -1170,9 +1170,9 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
             onClick={() => onSetViewMode(viewModeToggleTarget.nextViewMode)}
           >
             {viewMode === "list" ? (
-              <List size={14} className="shrink-0" />
+              <List size={14} className="shrink-0 ti-cyan" />
             ) : (
-              <ListTree size={14} className="shrink-0" />
+              <ListTree size={14} className="shrink-0 ti-cyan" />
             )}
             {viewModeToggleLabel}
           </button>
@@ -1186,14 +1186,14 @@ export const SftpPaneToolbar: React.FC<SftpPaneToolbarProps> = React.memo(({
             className={cn(menuItemClass, listDensity === "compact" && "text-primary")}
             onClick={() => onSetListDensity(listDensityToggleTarget)}
           >
-            <Rows3 size={14} className="shrink-0" />
+            <Rows3 size={14} className="shrink-0 ti-cyan" />
             {listDensityToggleLabel}
           </button>
         );
       case "filter":
         return (
           <button key={id} type="button" className={menuItemClass} onClick={handleToggleFilter}>
-            <Search size={14} className="shrink-0" />
+            <Search size={14} className="shrink-0 ti-blue" />
             {t("sftp.filter")}
           </button>
         );
