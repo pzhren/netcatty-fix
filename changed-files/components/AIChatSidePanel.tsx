@@ -29,11 +29,12 @@ import { classifyTaskMode, parseAgentMention, planTaskPhases, type SmartPhase } 
 import {
   requestSemanticMode,
   resolveHostAgentForMode,
+  resolveSemanticModeHosts,
   type SemanticMode,
 } from '../application/ai/semanticModeRouter';
 import type { AIPermissionMode } from '../infrastructure/ai/types';
 import { ModeConfirmCard } from './ai/ModeConfirmCard';
-import { readHostCollabConfig } from '../infrastructure/ai/hostCollab';
+import { readHostCollabConfig, writeHostCollabConfig, type HostCollabConfig } from '../infrastructure/ai/hostCollab';
 import { toast } from './ui/toast';
 import { useAgentDiscovery } from '../application/state/useAgentDiscovery';
 import {
@@ -92,7 +93,22 @@ import { resolveInheritedAIActiveSessionId } from '../domain/aiWorkspaceScopeInh
 import { aiSessionIdSetEqual, exactScopeAISessionsEqual } from '../domain/aiSessionsForScope';
 import { buildExternalAgentHistoryMessagesForBridge } from './ai/externalAgentHistory';
 import { canSendWithAgent, canJoinSquad, findEnabledExternalAgent } from './ai/agentSendEligibility';
+import { splitWorkspaceContextText } from './ai/workspaceFileUtils';
+import {
+  listWorkspaceFilesForMention,
+  buildWorkspaceFileContextMessage,
+  type WorkspaceFileBridge,
+  type WorkspaceFileMention,
+  type WorkspaceFileTarget,
+} from '../application/ai/workspaceFileContext';
 import { useAgentDetection } from '../application/state/agentDetectionStore';
+import {
+  getIdeWorkspace,
+  ideWorkspaceTarget,
+  subscribeIdeWorkspace,
+  type IdeWorkspace,
+} from '../application/state/ideWorkspaceStore';
+import { IdeWorkspacePicker } from './ai/IdeWorkspacePicker';
 import { registerGrantPersister } from '../infrastructure/ai/shared/approvalGate';
 import { stopAgentTurn } from '../infrastructure/ai/harness/agentStop';
 import { getAgentRuntime } from '../infrastructure/ai/harness/globalAgentRuntime';
@@ -117,7 +133,9 @@ import {
 } from './AIChatSidePanelHelpers';
 import { AIChatPanelContent } from './AIChatPanelContent';
 import { SupervisorSidePanel } from './ai/SupervisorSidePanel';
+import { useProviderModelNames } from './ai/useProviderModelNames';
 import { CollabSidePanel } from './ai/CollabSidePanel';
+import { composeAgentModelSelection, splitModelEffort } from '../infrastructure/ai/agentEffortPrefs';
 import { SupervisorRunHistoryDrawer } from './ai/SupervisorRunHistoryDrawer';
 import {
   readAiAssistantMode,
@@ -353,6 +371,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   notes = [],
   hosts = [],
   snippets = [],
+  workspaceFolder,
   onOpenVaultNote,
   onOpenVaultHost,
   onOpenVaultSnippet,
@@ -363,6 +382,16 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   workbenchSquadBar,
 }) => {
   const { t } = useI18n();
+  // 🗂️ IDE 模式工作区（2026-12-24）：终端侧栏没有工作台那样的工作文件夹，
+  // 所以 @文件 永远是空的。这里读 IDE 面板自己的工作区绑定（本地目录或
+  // 终端会话的远端目录），由用户通过输入框下方的「工作区」chip 设置。
+  const [ideWorkspace, setIdeWorkspace] = useState<IdeWorkspace>(() => getIdeWorkspace());
+  useEffect(() => subscribeIdeWorkspace(() => setIdeWorkspace(getIdeWorkspace())), []);
+  // 工作台自带工作文件夹时以它为准；IDE 模式才用面板自己的绑定。
+  const effectiveWorkspaceFolder = useMemo(() => {
+    if (workspaceFolder) return workspaceFolder;
+    return ideWorkspaceTarget(ideWorkspace);
+  }, [workspaceFolder, ideWorkspace]);
   // Only detected + enabled agents may be offered in any mode (switcher,
   // @mention, smart-mode confirm card). Full-catalog placeholders stay in
   // Settings where the user can enable them (2026-12-07).
@@ -376,8 +405,11 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const [assistantMode, setAssistantMode] = useState<AiAssistantMode>(() => assistantModeOverride ?? readAiAssistantMode());
   // 🧠 智能模式：路由结果确认卡与一次性续发放行标记。
   const [smartConfirm, setSmartConfirm] = useState<{ text: string; mode: AiAssistantMode; phases?: SmartPhase[]; agentId?: string } | null>(null);
-  /** One-shot agent designated with @mention for the next smart-mode send. */
+  /** One-shot agent designated with @mention for the next send. */
   const mentionAgentRef = useRef<string | null>(null);
+  // Set right before a rich console (supervisor) starts: switches the panel to
+  // a draft owned by the @mentioned agent so the run targets that agent.
+  const prepareAgentSelectionRef = useRef<((agentId: string) => void) | null>(null);
   const smartBypassRef = useRef(false);
   // 语义模式判定是异步的：判定期间锁住发送，防止连点 / 回车触发多次 headless turn。
   const modeResolvingRef = useRef(false);
@@ -453,16 +485,29 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     if (externalSendRequest.agentId) mentionAgentRef.current = externalSendRequest.agentId;
     if (!text.trim()) return;
     if (effectiveMode === 'supervisor') {
-      const root = panelRootRef.current;
-      const input = root?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
-      const sendButton = root?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
-      if (input && sendButton) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-        setter?.call(input, text);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.setTimeout(() => sendButton.click(), 60);
-        return;
-      }
+      // @agent in 自主/监督 mode: the supervisor drives a target session, so
+      // first park the panel on a draft owned by the mentioned agent.
+      if (externalSendRequest.agentId) prepareAgentSelectionRef.current?.(externalSendRequest.agentId);
+      // The supervisor console mounts after the mode switch commits, so poll
+      // briefly instead of querying the DOM in the same tick (a miss used to
+      // fall through to a plain chat send and silently swallow the task).
+      let attempts = 0;
+      const fillSupervisorComposer = () => {
+        const root = panelRootRef.current;
+        const input = root?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
+        const sendButton = root?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
+        if (input && sendButton) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+          setter?.call(input, text);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          window.setTimeout(() => sendButton.click(), 80);
+          return;
+        }
+        attempts += 1;
+        if (attempts < 25) window.setTimeout(fillSupervisorComposer, 120);
+      };
+      window.setTimeout(fillSupervisorComposer, 120);
+      return;
     }
     // The workbench already ran its own ModeConfirmCard before dispatching
     // here — skip this panel's smart confirmation gate so the message is sent
@@ -805,10 +850,13 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
 
   // Supervised runs can start from a fresh draft: create the session exactly
   // like the first composer send does, so typing a goal is enough to launch.
-  const ensureSupervisorSession = useCallback((): AISession | null => {
-    if (activeSession) return activeSession;
+  // An explicit agentId (@agent mention, 2026-12-22) targets that agent even
+  // when the active session belongs to a different one.
+  const ensureSupervisorSession = useCallback((agentId?: string): AISession | null => {
+    if (activeSession && (!agentId || activeSession.agentId === agentId)) return activeSession;
+    const targetAgentId = agentId || currentAgentId;
     const scope: AISessionScope = { type: scopeType, targetId: scopeTargetId, hostIds: scopeHostIds };
-    const created = createSession(scope, currentAgentId);
+    const created = createSession(scope, targetAgentId);
     clearScopeDraft();
     showScopeSessionView(created.id);
     setActiveSessionId(created.id);
@@ -905,6 +953,123 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     ));
   }, [currentAgentId, updateScopeDraft]);
 
+  // 2026-12-28（用户反馈「缺少添加到对话/引用功能」的真根因之一）：
+  // 外层 React.memo 的 props 比较器为省性能忽略 draftsByScope 的文本差异，
+  // 光调 setInputValue 写草稿不会触发本组件重渲染，非受控 textarea 拿不到新值。
+  // 引用/添加消息时额外 bump 一个本地 state 强制重渲染（不挂在打字 onChange 路径上）。
+  // 2026-12-28（用户指定，参考 ChatGPT 引用卡片）：引用不直接写进 textarea 文本，
+  // 而是作为独立 chip 卡片显示在输入框上方，可单独移除；发送时拼进上下文块随消息发出。
+  const [quotedSnippets, setQuotedSnippets] = useState<Array<{ id: string; text: string }>>([]);
+  const quotedSnippetsRef = useRef(quotedSnippets);
+  quotedSnippetsRef.current = quotedSnippets;
+  useEffect(() => {
+    setQuotedSnippets([]);
+  }, [scopeKey]);
+  const addQuotedSnippet = useCallback((quotedText: string) => {
+    const clean = (quotedText || '').trim();
+    if (!clean) return;
+    setQuotedSnippets((prev) => [
+      ...prev,
+      { id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, text: clean },
+    ]);
+  }, []);
+  const removeQuotedSnippet = useCallback((id: string) => {
+    setQuotedSnippets((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  // 📎 @文件 mention（2026-12-22）：工作区文件列表 + 本轮要解析的 @token。
+  // 侧栏（编辑器模式）与工作台欢迎页共用同一套读取/内嵌逻辑。列表随工作文件夹
+  // 变化时拉一次（最多 200 项），不随每次输入抖动。
+  const [workspaceFilesForMention, setWorkspaceFilesForMention] = useState<Array<{ token: string; path: string }>>([]);
+  const fileMentionsRef = useRef<WorkspaceFileMention[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const bridge = getNetcattyBridge() as unknown as WorkspaceFileBridge | undefined;
+    void listWorkspaceFilesForMention(bridge, effectiveWorkspaceFolder ?? undefined).then((files) => {
+      if (!cancelled) setWorkspaceFilesForMention(files);
+    });
+    return () => { cancelled = true; };
+  }, [effectiveWorkspaceFolder?.rootPath, effectiveWorkspaceFolder?.sessionId, effectiveWorkspaceFolder?.isRemote]);
+
+  const handleMentionWorkspaceFile = useCallback((file: WorkspaceFileMention) => {
+    fileMentionsRef.current = [
+      ...fileMentionsRef.current.filter((f) => f.path !== file.path),
+      file,
+    ];
+    // Don't strip the token from the composer text (the user sees it inline);
+    // buildWorkspaceFileContextMessage appends the content after the task text.
+    const current = currentDraftRef.current?.text ?? '';
+    // 敲 @ 触发折叠菜单后选文件时，末尾可能还留着触发用的裸 "@"；
+    // 与 agent/host 的 insertInlineMentionToken 一致，只替换未完成的 @query，
+    // 否则会出现 "@Kimi @ @build_ppt_v2.py" 这样的多余 "@"（2026-12-23 用户截图）。
+    const trailingQuery = /(^|\s)@([^\s@]*)$/.exec(current);
+    const base = trailingQuery
+      ? current.slice(0, current.length - trailingQuery[2].length - 1)
+      : current;
+    if (current.endsWith(`@${file.token} `)) return;
+    const next = `${base}${base && !base.endsWith(' ') ? ' ' : ''}@${file.token} `;
+    setInputValue(next);
+  }, [setInputValue]);
+
+  // 工作区文件右键「添加到对话」（2026-12-22）：在已打开会话中插入 @token 并登记正文内嵌。
+  useEffect(() => {
+    const onAdd = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string; name?: string; target?: string }>).detail;
+      if (detail?.target !== 'chat' || !detail.path || !detail.name) return;
+      handleMentionWorkspaceFile({ token: detail.name, path: detail.path });
+      setWorkspaceFilesForMention((prev) => (
+        prev.some((file) => file.path === detail.path)
+          ? prev
+          : [...prev, { token: detail.name!, path: detail.path! }]
+      ));
+    };
+    window.addEventListener('netcatty:add-workspace-file-to-chat', onAdd);
+    return () => window.removeEventListener('netcatty:add-workspace-file-to-chat', onAdd);
+  }, [handleMentionWorkspaceFile]);
+
+  // SFTP 文件树右键「添加到对话」（2026-12-26）：文件可以来自 AI 工作区之外、
+  // 且连接可能是另一个终端会话，所以把该文件的读取目标一起带进 mention。
+  useEffect(() => {
+    const onAdd = (event: Event) => {
+      const detail = (event as CustomEvent<{
+        path?: string;
+        name?: string;
+        isLocal?: boolean;
+        sessionId?: string;
+      }>).detail;
+      if (!isVisible || !detail?.path || !detail.name) return;
+      const parent = detail.path.replace(/[\\/]+$/, '');
+      const sep = detail.path.includes('\\') && !detail.path.includes('/') ? '\\' : '/';
+      const idx = Math.max(parent.lastIndexOf('/'), parent.lastIndexOf('\\'));
+      const dir = idx > 0 ? parent.slice(0, idx) : (detail.isLocal ? parent : '/');
+      const target: WorkspaceFileTarget = detail.isLocal
+        ? { rootPath: dir, isRemote: false }
+        : { rootPath: dir, isRemote: true, sessionId: detail.sessionId };
+      handleMentionWorkspaceFile({ token: detail.name, path: detail.path, target });
+      setWorkspaceFilesForMention((prev) => (
+        prev.some((file) => file.path === detail.path)
+          ? prev
+          : [...prev, { token: detail.name!, path: detail.path! }]
+      ));
+    };
+    window.addEventListener('netcatty:add-file-to-ai-chat', onAdd);
+    return () => window.removeEventListener('netcatty:add-file-to-ai-chat', onAdd);
+  }, [handleMentionWorkspaceFile, isVisible]);
+
+  // @mention → 下一次发送/监督运行使用的 agent（2026-12-22）：把面板切到该
+  // agent 的草稿，后续 createSession / SupervisorSidePanel 的 taskAgentId 都取
+  // 这里选中的 agent，@Catty / @codex 才能在自主模式真正生效。
+  const prepareAgentSelection = useCallback((agentId: string) => {
+    if (!agentId) return;
+    showScopeDraftView();
+    ensureScopeDraft(agentId);
+    updateScopeDraft(agentId, (draft) => ({
+      ...selectDraftForAgentSwitch(draft, agentId, Boolean(activeSessionRef.current?.messages.length)),
+    }));
+    setShowHistory(false);
+  }, [ensureScopeDraft, showScopeDraftView, updateScopeDraft]);
+  prepareAgentSelectionRef.current = prepareAgentSelection;
+
   const addFiles = useCallback(async (inputFiles: File[]) => {
     enterScopeDraftMode(currentAgentId, panelViewRef.current.mode === 'session');
     await addDraftFiles(scopeKey, currentAgentId, inputFiles);
@@ -913,6 +1078,65 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const removeFile = useCallback((fileId: string) => {
     removeDraftFile(scopeKey, currentAgentId, fileId);
   }, [removeDraftFile, scopeKey, currentAgentId]);
+
+  // 🗂️ IDE 模式的工作区选择器（2026-12-24）：终端侧栏没有工作台那样的工作
+  // 文件夹，@文件 一直是空的。这里让用户选一个本地目录，或绑定某个已连接
+  // 终端会话的远端工作目录。
+  const ideWorkspaceRemoteOptions = useMemo(() => {
+    if (workspaceFolder) return [];
+    return terminalSessions
+      .filter((session) => session.connected)
+      .map((session) => ({
+        sessionId: session.sessionId,
+        label: session.label || session.hostname || session.sessionId,
+      }));
+  }, [terminalSessions, workspaceFolder]);
+
+  const pickIdeLocalDirectory = useCallback(async (): Promise<string | null> => {
+    const bridge = getNetcattyBridge() as unknown as {
+      pickLocalDirectory?: () => Promise<{ canceled?: boolean; filePaths?: string[] }>;
+    } | undefined;
+    if (!bridge?.pickLocalDirectory) return null;
+    try {
+      const result = await bridge.pickLocalDirectory();
+      if (result?.canceled) return null;
+      return result?.filePaths?.[0] ?? null;
+    } catch (err) {
+      console.warn('[AI] local directory picker failed:', err);
+      return null;
+    }
+  }, []);
+
+  const listIdeRemoteDir = useCallback(async (sessionId: string, dirPath: string) => {
+    const bridge = getNetcattyBridge() as unknown as {
+      listAutocompleteRemoteDir?: (
+        sessionId: string,
+        path: string,
+        foldersOnly: boolean,
+        filterPrefix?: string,
+        limit?: number,
+      ) => Promise<{ success: boolean; entries?: Array<{ name: string; type?: string }> }>;
+    } | undefined;
+    if (!bridge?.listAutocompleteRemoteDir) return [];
+    const result = await bridge.listAutocompleteRemoteDir(sessionId, dirPath, true, '', 200);
+    if (!result?.success) throw new Error('list remote dir failed');
+    return (result.entries ?? [])
+      .filter((entry) => entry.type === 'dir' || entry.type === 'directory')
+      .map((entry) => ({ name: entry.name, type: entry.type ?? 'dir' }));
+  }, []);
+
+  const ideWorkspacePicker = useMemo(() => {
+    // The workbench already owns a working folder — no second picker there.
+    if (workspaceFolder) return undefined;
+    return (
+      <IdeWorkspacePicker
+        t={t}
+        remoteOptions={ideWorkspaceRemoteOptions}
+        onPickLocalDirectory={pickIdeLocalDirectory}
+        onListRemoteDir={listIdeRemoteDir}
+      />
+    );
+  }, [workspaceFolder, ideWorkspaceRemoteOptions, pickIdeLocalDirectory, listIdeRemoteDir, t]);
 
   // External turns keep the tools from launch; changed settings cannot enable note reads mid-turn.
   const canMentionNotes = currentAgentId === 'catty' || (toolIntegrationMode === 'mcp' && !isStreaming);
@@ -1218,8 +1442,12 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       storedModelId,
       runtimePresets,
     );
-    if (normalizedStoredModelId && normalizedStoredModelId !== storedModelId) {
-      setAgentModel(agentId, normalizedStoredModelId);
+    // Model storage keeps pure ids; effort is stored independently.
+    const pureModelId = normalizedStoredModelId
+      ? splitModelEffort(normalizedStoredModelId).modelId
+      : '';
+    if (pureModelId && pureModelId !== (storedModelId ? splitModelEffort(storedModelId).modelId : '')) {
+      setAgentModel(agentId, pureModelId);
       return;
     }
 
@@ -1441,6 +1669,16 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       }));
   }, [currentAgentId, externalAgents, agentModelPresets, cattyConfiguredProviders]);
 
+  // 2026-12-24: the @收藏模型 list must name a model exactly like the model
+  // picker row ("国外-免费"), not a token guessed from the model id
+  // ("@Claude"). The picker reads the provider catalog, so the mention list
+  // reads the same catalog.
+  const providerModelNames = useProviderModelNames(providers);
+  const favoriteModelNames = useMemo(() => ({
+    models: providerModelNames,
+    providers: new Map((providers ?? []).map((provider) => [provider.id, provider.name])),
+  }), [providerModelNames, providers]);
+
   const handleAgentModelSelect = useCallback((modelId: string) => {
     setAgentModel(currentAgentId, modelId);
   }, [currentAgentId, setAgentModel]);
@@ -1585,6 +1823,39 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     const liveDraft = currentDraftRef.current ?? draft;
     if (!validateNoteMentions(liveDraft?.attachments ?? [])) return;
     let trimmed = liveDraft?.text.trim() ?? '';
+    // 引用卡片作为 📎 上下文块附加到消息末尾（splitWorkspaceContextText 会把它归入
+    // contextSuffix，不参与 @agent / 语义路由解析），发送后清空卡片。
+    if (quotedSnippetsRef.current.length > 0) {
+      const quoteLines = quotedSnippetsRef.current.map((q) => `> ${q.text.split('\n').join('\n> ')}`).join('\n');
+      trimmed = `${trimmed}${trimmed ? '\n\n' : '\n\n'}📎 引用内容\n${quoteLines}`.trim();
+      quotedSnippetsRef.current = [];
+      setQuotedSnippets([]);
+    }
+    // 📎 @文件 mention：把本轮选中的工作区文件正文内嵌进消息，再走后续
+    // @agent / 语义路由（它们用 splitWorkspaceContextText 排除 📎 块）。
+    if (fileMentionsRef.current.length) {
+      const bridge = getNetcattyBridge() as unknown as WorkspaceFileBridge | undefined;
+      trimmed = await buildWorkspaceFileContextMessage({
+        text: trimmed,
+        fileMentions: fileMentionsRef.current,
+        bridge,
+        target: effectiveWorkspaceFolder ?? undefined,
+        header: t('aiWorkbench.fileContextHeader'),
+      });
+      fileMentionsRef.current = [];
+    }
+    // @agent mention designates the executor in EVERY mode (2026-12-22): parse
+    // once here, strip the token from the task text and remember the agent.
+    // Previously only the smart branch did this, so 监管/自主/协作 ignored @agent.
+    // 📎 上下文块（可能内嵌文件正文）不参与 @agent 解析与语义路由：正文里的
+    // "@xxx" 不是用户指定 agent，也不能被从正文里剥掉；发送时再拼回正文。
+    const { task: taskBody, context: contextSuffix } = splitWorkspaceContextText(trimmed);
+    const inlineMention = taskBody ? parseAgentMention(taskBody, mentionAgentOptions) : null;
+    if (inlineMention) {
+      trimmed = `${inlineMention.cleanedText}${contextSuffix}`;
+      mentionAgentRef.current = inlineMention.agentId;
+    }
+    const routingText = inlineMention ? inlineMention.cleanedText : taskBody;
     // 🧠 智能模式 (2026-12-09 用户要求)：单任务不再强制弹「执行方案确认卡」。
     // 路由到监管（单 agent 直答）→ 不弹卡，用路由后的文本继续走直发流程；
     // 路由到监督 → 转交监督控制台直接执行；只有路由到协作（多 agent、需要
@@ -1594,20 +1865,21 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     // 不再用长度 / 分句数 / 关键词规则拍板。判定期间锁发送，失败兜底 auto。
     if (assistantMode === 'smart' && trimmed && !smartBypassRef.current) {
       if (modeResolvingRef.current) return;
-      const mention = parseAgentMention(trimmed, mentionAgentOptions);
-      const routedText = mention ? mention.cleanedText : trimmed;
+      const routedText = routingText;
+      const mentionAgentId = mentionAgentRef.current;
       let routedMode: SemanticMode;
       modeResolvingRef.current = true;
       setIsSending(true);
       try {
-        const host = resolveHostAgentForMode({
+        const modeHostParams = {
           externalAgents,
           agentModelMap,
           hostAgentId: readHostCollabConfig().hostAgentId,
-        });
+        };
         const decision = await requestSemanticMode({
           task: routedText,
-          host,
+          host: resolveHostAgentForMode(modeHostParams),
+          hosts: resolveSemanticModeHosts(modeHostParams),
           permissionMode: globalPermissionMode as AIPermissionMode | undefined,
         });
         routedMode = decision.mode;
@@ -1620,31 +1892,31 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         setIsSending(false);
       }
       if (routedMode === 'supervisor') {
-        if (mention?.agentId) mentionAgentRef.current = mention.agentId;
+        // @agent 指定：监督运行的目标 agent 由会话/draft 决定，先切到该
+        // agent 的草稿，SupervisorSidePanel 才会用它的 taskAgentId 起跑。
+        if (mentionAgentId) prepareAgentSelection(mentionAgentId);
         handleAssistantModeChange('supervisor');
         window.setTimeout(() => {
           const input = panelRootRef.current?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
           const sendButton = panelRootRef.current?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
           if (!input || !sendButton) return;
           const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-          setter?.call(input, routedText);
+          setter?.call(input, trimmed);
           input.dispatchEvent(new Event('input', { bubbles: true }));
-          window.setTimeout(() => sendButton.click(), 60);
-        }, 300);
+          window.setTimeout(() => sendButton.click(), 80);
+        }, 400);
         return;
       }
       if (routedMode === 'collab') {
         setSmartConfirm({
-          text: routedText,
+          text: trimmed,
           mode: routedMode,
           phases: planTaskPhases(routedText),
-          agentId: mention?.agentId,
+          agentId: mentionAgentId ?? undefined,
         });
         return;
       }
-      // auto: send the routed text directly (no confirm card).
-      if (mention?.agentId) mentionAgentRef.current = mention.agentId;
-      trimmed = routedText;
+      // auto: `trimmed` 已是剥除 @token 后并拼回上下文块的完整 payload，直接发。
     }
     smartBypassRef.current = false;
     const sendScopeKey = scopeKey;
@@ -1668,11 +1940,26 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       (attachment) => isVaultNoteAttachment(attachment) && attachment.vaultNoteTitle,
     )?.vaultNoteTitle ?? '';
     const titleText = trimmed || noteOnlyTitle.trim();
+    // @agent（inline 或 workbench 透传）显式指定执行方：允许它与当前面板 agent
+    // 不同，不能被下面「等待期间 agent 被切换」的防抖守卫误杀（2026-12-22）。
+    const explicitAgentOverride = mentionAgentRef.current != null;
     const sendAgentId = mentionAgentRef.current
       ?? (currentSessionView?.agentId ?? liveDraft?.agentId ?? currentAgentId);
     mentionAgentRef.current = null;
     const agentConfig = sendAgentId !== 'catty' ? findEnabledExternalAgent(externalAgents, sendAgentId) : undefined;
     if (sendAgentId !== 'catty' && !agentConfig) return;
+    // 模型按目标 agent 选择：@ 指定了别的 agent 时不能套用当前面板 agent 的模型。
+    const selectedModelForSendAgent = (): string | undefined => {
+      if (sendAgentId === currentAgentId) return selectedAgentModel;
+      if (sendAgentId === 'catty') return undefined;
+      const presets = getAgentModelPresets(
+        agentConfig?.command,
+        getExternalAgentSdkBackend(agentConfig),
+      );
+      const stored = agentModelMapRef.current[sendAgentId];
+      if (stored) return normalizeStoredAgentModelSelection(stored, presets) ?? stored;
+      return presets[0] ? resolveAgentModelSelection(presets[0]) : undefined;
+    };
 
     const selectedSkillSlugs = liveDraft?.selectedUserSkillSlugs ?? [];
     const modelPrompt = buildPromptWithTerminalSelectionAttachments(trimmed, attachments);
@@ -1704,9 +1991,11 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       }
       // A quick send must await the same config probe as the picker. Its model
       // also takes precedence over App Server's built-in model catalog.
-      const configModel = await loadCodexConfigModel();
-      let sendSelectedAgentModel = configModel ?? selectedAgentModel;
-      if (!configModel && currentAgentConfig && shouldLoadSdkRuntimeModels(currentAgentConfig)) {
+      // 仅当发送方就是当前面板 agent 时探测的结果才适用（2026-12-22 @agent）。
+      const sameAgent = sendAgentId === currentAgentId;
+      const configModel = sameAgent ? await loadCodexConfigModel() : null;
+      let sendSelectedAgentModel = sameAgent ? (configModel ?? selectedAgentModel) : selectedModelForSendAgent();
+      if (sameAgent && !configModel && currentAgentConfig && shouldLoadSdkRuntimeModels(currentAgentConfig)) {
         const runtimeTarget = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
         if (runtimeTarget) {
           const catalog = await loadSdkRuntimeModelCatalog(runtimeTarget);
@@ -1737,9 +2026,25 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         }
       }
       setIsSending(false);
+      // Compose the driver-facing `<modelId>/<effort>` from the pure model id
+      // and the independently stored effort (legacy suffix still honoured).
+      if (sendAgentId !== 'catty' && sendSelectedAgentModel) {
+        const sendPresets = getAgentModelPresets(
+          agentConfig?.command,
+          getExternalAgentSdkBackend(agentConfig),
+        );
+        sendSelectedAgentModel = composeAgentModelSelection({
+          modelId: sendSelectedAgentModel,
+          effort: agentThinkingMap?.[sendAgentId] || '',
+          presets: sendPresets,
+        });
+      }
       const sendPermissionMode = permissionModeRef.current;
       if (isSendStale()) return;
-      if (currentAgentId !== sendAgentId) return;
+      // In-flight agent switch guard: only applies to implicit sends. An explicit
+      // @agent designation legitimately targets a different agent than the
+      // panel's current one (2026-12-22).
+      if (currentAgentId !== sendAgentId && !explicitAgentOverride) return;
       const liveView = panelViewRef.current;
       if (liveView.mode !== currentPanelView.mode) return;
       if (
@@ -1900,7 +2205,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     clearScopeDraft, showScopeSessionView, setActiveSessionId,
     flushDraftText, reconcilePendingComposerText, currentAgentConfig, buildExternalAgentRuntimeModelTarget,
     loadSdkRuntimeModelCatalog, applySdkRuntimeModelCatalog,
-    mentionAgentOptions, assistantMode,
+    mentionAgentOptions, assistantMode, prepareAgentSelection,
   ]);
   const handleSendRef = useRef(handleSend);
   handleSendRef.current = handleSend;
@@ -1917,7 +2222,9 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       const snap = supervisorSessionStore.getSnapshot();
       const terminal = snap.status === 'completed'
         || snap.status === 'stopped'
-        || snap.status === 'error'
+        // 监督状态枚举没有 'error'（连续出错停机是 'error_loop'）——旧比较永远为 false，
+        // 智能流水线要等到 'idle' 才继续，多等一轮轮询。
+        || snap.status === 'error_loop'
         || snap.status === 'idle';
       if (terminal && snap.updatedAt !== null && snap.updatedAt > startedBefore) return snap;
       if (snap.finishedAt !== null && snap.finishedAt > startedBefore) return snap;
@@ -1984,14 +2291,17 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     const agentId = smartConfirm?.agentId;
     setSmartConfirm(null);
     if (!text) return;
-    // @mention designates the sending agent for the direct (auto) path; for
-    // supervisor/collab consoles their own agent configs remain in charge.
-    if (agentId && (target === 'smart' || target === 'auto')) mentionAgentRef.current = agentId;
+    // 协作只驱动外部 CLI：@Catty（内置）在协作模式按单代理 Catty 直发（2026-12-22）。
+    const finalTarget: AiAssistantMode = target === 'collab' && agentId === 'catty' ? 'auto' : target;
     if (phases && phases.length > 1) {
       void runSmartPipeline(phases);
       return;
     }
-    if (target === 'smart' || target === 'auto') {
+    if (finalTarget === 'smart' || finalTarget === 'auto') {
+      if (agentId) {
+        mentionAgentRef.current = agentId;
+        prepareAgentSelection(agentId);
+      }
       handleAssistantModeChange('auto');
       smartBypassRef.current = true;
       setInputValue(text);
@@ -2003,23 +2313,51 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       }, 350);
       return;
     }
-    handleAssistantModeChange(target);
+    if (finalTarget === 'supervisor' && agentId) {
+      // @agent 指定监督运行的执行方：先切到该 agent 的草稿再起监督。
+      prepareAgentSelection(agentId);
+    }
+    handleAssistantModeChange(finalTarget);
     window.setTimeout(() => {
-      if (target === 'collab') {
+      if (finalTarget === 'collab') {
+        let configForRun: HostCollabConfig | undefined;
+        if (agentId && agentId !== 'catty') {
+          const base = readHostCollabConfig();
+          configForRun = {
+            ...base,
+            hostAgentId: agentId,
+            executorAgentIds: base.executorAgentIds.includes(agentId)
+              ? base.executorAgentIds
+              : [...base.executorAgentIds, agentId],
+            autoSquad: false,
+          };
+          writeHostCollabConfig(configForRun);
+        }
         // CollabSidePanel listens on mount; dispatch after the mode remount.
-        try { window.dispatchEvent(new CustomEvent('netcatty:collab-task', { detail: { text } })); } catch { /* ignore */ }
+        try {
+          window.dispatchEvent(new CustomEvent('netcatty:collab-task', {
+            detail: { text, ...(configForRun ? { config: configForRun, autoRun: true } : {}) },
+          }));
+        } catch { /* ignore */ }
         return;
       }
-      const input = panelRootRef.current?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
-      const sendButton = panelRootRef.current?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
-      if (input && sendButton) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-        setter?.call(input, text);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.setTimeout(() => sendButton.click(), 60);
-      }
+      let attempts = 0;
+      const fillSupervisor = () => {
+        const input = panelRootRef.current?.querySelector<HTMLTextAreaElement>('[data-supervisor-composer-input]');
+        const sendButton = panelRootRef.current?.querySelector<HTMLButtonElement>('[data-supervisor-composer-send]');
+        if (input && sendButton) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+          setter?.call(input, text);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          window.setTimeout(() => sendButton.click(), 80);
+          return;
+        }
+        attempts += 1;
+        if (attempts < 25) window.setTimeout(fillSupervisor, 120);
+      };
+      window.setTimeout(fillSupervisor, 120);
     }, 400);
-  }, [smartConfirm, handleAssistantModeChange, setInputValue, runSmartPipeline]);
+  }, [smartConfirm, handleAssistantModeChange, setInputValue, runSmartPipeline, prepareAgentSelection]);
 
   const handleCompact = useCallback(async () => {
     const session = activeSessionRef.current;
@@ -2344,6 +2682,16 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       const abortController = new AbortController();
       abortControllersRef.current.set(session.id, abortController);
       const liveSession = sessionsRef.current.find((s) => s.id === session.id);
+      const branchPresets = isExternalAgent
+        ? getAgentModelPresets(agentConfig?.command, getExternalAgentSdkBackend(agentConfig))
+        : [];
+      const branchSelectedAgentModel = isExternalAgent
+        ? composeAgentModelSelection({
+          modelId: selectedAgentModel,
+          effort: agentThinkingMap?.[sendAgentId] || '',
+          presets: branchPresets,
+        })
+        : undefined;
       if (isExternalAgent && agentConfig) {
         try {
           // Branches never resume the parent's CLI thread: a fresh thread with
@@ -2356,7 +2704,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
             terminalSessions,
             defaultTargetSession,
             providers,
-            selectedAgentModel,
+            selectedAgentModel: branchSelectedAgentModel,
             toolIntegrationMode,
             selectedUserSkillSlugs: [],
             permissionMode: permissionModeRef.current,
@@ -2583,6 +2931,9 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         canCompact={canCompact}
         inputValue={inputValue}
         setInputValue={setInputValue}
+        onQuoteText={addQuotedSnippet}
+        quotedSnippets={quotedSnippets}
+        onRemoveQuotedSnippet={removeQuotedSnippet}
         handleSend={handleSend}
         handleCompact={handleCompact}
         handleSteer={handleSteer}
@@ -2611,6 +2962,12 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         addFiles={addFiles}
         removeFile={removeFile}
         onMentionNote={canMentionNotes ? mentionNote : undefined}
+        workspaceFilesForMention={workspaceFilesForMention}
+        onMentionWorkspaceFile={handleMentionWorkspaceFile}
+        workspacePicker={ideWorkspacePicker}
+        favoriteModelPool={supervisorModelPool}
+        favoriteModelNames={favoriteModelNames}
+        mentionAgents={mentionAgentOptions}
         terminalSessions={terminalSessions}
         selectedUserSkills={selectedUserSkills}
         userSkillOptions={userSkillOptions}
@@ -2645,6 +3002,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
             taskAgentId={currentAgentId}
             onEnsureSession={ensureSupervisorSession}
             externalAgents={externalAgents}
+            pickerScope={currentAgentId}
+            hosts={hosts}
+            notes={notes}
+            favoriteModelNames={favoriteModelNames}
           />
         )}
         supervisorHistoryPane={(
@@ -2709,6 +3070,7 @@ const AI_CHAT_SIDE_PANEL_AI_STATE_KEYS = [
   'maxIterations',
   'webSearchConfig',
   'quickMessages',
+  'workspaceFolder',
 ] as const satisfies readonly (keyof AIChatSidePanelProps)[];
 
 export function aiChatSidePanelPropsAreEqual(

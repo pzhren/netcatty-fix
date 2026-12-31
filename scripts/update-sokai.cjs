@@ -41,10 +41,25 @@ const robocopy = (args) => {
 };
 
 const running = () => {
+  // 双实例约定（2026-11-18）：D:/APP/Netcatty/Netcatty-秒开 = 体验版（本脚本目标），
+  // D:/APP/Netcatty-秒开 = 稳定版。只有「目标目录」的实例会被热替换 asar 崩掉，
+  // 稳定版在旁边运行不冲突 → 守卫按 exe 路径精确匹配，不再全局拦截。
+  const isTargetExe = (p) => {
+    try { return path.resolve(String(p).trim()).toLowerCase() === path.resolve(SOKAI_DIR).toLowerCase(); }
+    catch { return false; }
+  };
   try {
-    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq Netcatty.exe', '/NH'], { encoding: 'utf8' });
-    return /Netcatty\.exe/i.test(out);
-  } catch { return false; }
+    const out = execFileSync('powershell', ['-NoProfile', '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='Netcatty.exe'\" | ForEach-Object { $_.ExecutablePath }"],
+      { encoding: 'utf8' });
+    return out.split(/\r?\n/).some(isTargetExe);
+  } catch {
+    // CIM 不可用时退回保守策略：有任何 Netcatty.exe 都拦截
+    try {
+      const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq Netcatty.exe', '/NH'], { encoding: 'utf8' });
+      return /Netcatty\.exe/i.test(out);
+    } catch { return false; }
+  }
 };
 
 if (!fs.existsSync(LIVE_ASAR)) {

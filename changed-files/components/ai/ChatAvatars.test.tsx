@@ -56,6 +56,16 @@ test("chat avatars: assistant avatar has no bubble background", () => {
   assert.doesNotMatch(classes, /bg-white|bg-violet|bg-emerald|bg-orange|bg-sky/);
 });
 
+test("chat avatars: user avatar has no background or border (2026-12-22)", () => {
+  const markup = render({ type: "builtin", name: "Catty Agent" });
+  const hit = markup.match(/data-chat-user-avatar="true"[^>]*class="([^"]*)"/)
+    ?? markup.match(/class="([^"]*)"[^>]*data-chat-user-avatar="true"/);
+  assert.ok(hit, "user avatar element must render");
+  const classes = hit[1] ?? "";
+  assert.match(classes, /bg-transparent/);
+  assert.doesNotMatch(classes, /bg-muted|bg-accent|border-border\/50/);
+});
+
 test("chat avatars: messages, ids and content survive the avatar row wrapper", () => {
   const markup = render();
   assert.match(markup, /hello/);

@@ -130,3 +130,68 @@ export function buildWorkspaceContextText(text: string, filePaths: string[], hea
   if (!unique.length) return clean;
   return `${clean}\n\n📎 ${header}\n${unique.map((item) => `- ${item}`).join('\n')}`;
 }
+
+export interface WorkspaceContextFile {
+  /** Workspace-relative label shown to the model. */
+  path: string;
+  /** File text embedded in the prompt; omitted/empty keeps a path-only line. */
+  content?: string;
+  /** True when the content was cut to fit the context budget. */
+  truncated?: boolean;
+}
+
+/**
+ * Build the context block for @file and "＋" picker attachments.
+ *
+ * 2026-12-22（用户）：@上下文 在协作/监督/外部 CLI 模式下不生效。根因是只给出
+ * 相对路径列表：外部 CLI 的工作目录不一定是工作文件夹，远端服务器上的文件本地
+ * CLI 也根本读不到。因此把文件内容（有上限）直接内嵌进消息文本，所有模式与
+ * 所有执行代理拿到的 prompt 都自带上下文，不再依赖执行方的 cwd / 权限。
+ */
+export function buildWorkspaceContextTextWithContents(
+  text: string,
+  files: WorkspaceContextFile[],
+  header = 'Context files',
+): string {
+  const clean = text.trim();
+  if (!clean) return '';
+  const entries = (files ?? [])
+    .map((file) => ({
+      path: (file?.path ?? '').trim(),
+      content: (file?.content ?? '').trim(),
+      truncated: Boolean(file?.truncated),
+    }))
+    .filter((file) => file.path);
+  if (!entries.length) return clean;
+  const seen = new Set<string>();
+  const unique = entries.filter((file) => {
+    if (seen.has(file.path)) return false;
+    seen.add(file.path);
+    return true;
+  });
+  const lines = [clean, '', `📎 ${header}`];
+  for (const file of unique) {
+    lines.push(`- ${file.path}`);
+    if (!file.content) continue;
+    lines.push(`<<<FILE ${file.path}${file.truncated ? ' (truncated)' : ''}>>>`);
+    lines.push(file.content);
+    lines.push(`<<<END FILE ${file.path}>>>`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Split a workbench payload back into the user's own task text and the context
+ * block appended by buildWorkspaceContextText*.
+ *
+ * 2026-12-22：正文内嵌后，@agent 解析、语义模式判定与编队提案只能看用户写的
+ * 任务部分——否则文件正文里的 "@codex" 之类文本会被误当成 mention（还会被从
+ * 正文里剥掉），32k 字符的正文也会拖慢模式判定与提案的模型调用。
+ */
+export function splitWorkspaceContextText(text: string): { task: string; context: string } {
+  const value = text ?? '';
+  const marker = '\n\n📎 ';
+  const index = value.indexOf(marker);
+  if (index < 0) return { task: value.trim(), context: '' };
+  return { task: value.slice(0, index).trim(), context: value.slice(index) };
+}

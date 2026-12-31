@@ -164,14 +164,28 @@ function hashTree(dir) {
   assert.ok([...before.keys()].every((rel) => rel.startsWith('dist/') || after.has(rel)), 'no non-dist entry may vanish');
   console.log('flags OK; vanished dist entries:', vanished, '; new entries:', newEntries);
 
-  // 5b. unpacked tree identical
+  // 5b. unpacked tree identical (unless explicitly allowlisted for main-process
+  // tool description updates that must also reach app.asar.unpacked on disk).
+  const allowUnpackedDiff = new Set(
+    String(process.env.ALLOW_UNPACKED_DIFF || '').split(',').map((s) => s.trim()).filter(Boolean),
+  );
   const oldUnpacked = hashTree(unpackedDir);
   const newUnpacked = hashTree(path.join(OUT_DIR, 'app.asar.unpacked'));
   let treeMismatch = 0;
+  const allowedSeen = new Set();
   for (const [rel, hash] of oldUnpacked) {
-    if (newUnpacked.get(rel) !== hash) { treeMismatch += 1; console.log('UNPACKED DIFF:', rel); }
+    if (newUnpacked.get(rel) !== hash) {
+      if (allowUnpackedDiff.has(rel)) { allowedSeen.add(rel); continue; }
+      treeMismatch += 1; console.log('UNPACKED DIFF:', rel);
+    }
+  }
+  for (const rel of allowUnpackedDiff) {
+    assert.ok(oldUnpacked.has(rel) && newUnpacked.has(rel), `allowlisted unpacked file must exist on both sides: ${rel}`);
+    assert.notEqual(newUnpacked.get(rel), oldUnpacked.get(rel), `allowlisted unpacked file should differ: ${rel}`);
+    allowedSeen.add(rel);
   }
   assert.equal(treeMismatch, 0, 'unpacked tree must be identical');
+  if (allowedSeen.size) console.log('unpacked allowlisted updates OK:', [...allowedSeen].join(', '));
   console.log('unpacked tree OK');
 
   // 6. dist markers — the supervisor UI lives in the lazy AIChatSidePanel

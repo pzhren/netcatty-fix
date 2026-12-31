@@ -147,6 +147,7 @@ export const UserChatAvatar: React.FC<{
     }
   };
 
+  // 头像后面不要任何底色/描边（2026-12-22 用户要求）：与助手头像一致，只保留图标本身；hover 仅微调透明度。
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -154,7 +155,7 @@ export const UserChatAvatar: React.FC<{
           type="button"
           title={t('ai.chat.userAvatarPicker')}
           aria-label={t('ai.chat.userAvatarPicker')}
-          className={`${AVATAR_ROW_SIZE_CLASS} flex shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-border/50 bg-muted/45 transition-colors hover:bg-accent/20`}
+          className={`${AVATAR_ROW_SIZE_CLASS} flex shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-full border border-transparent bg-transparent transition-opacity hover:opacity-80`}
           data-chat-user-avatar="true"
         >
           {showImage ? (

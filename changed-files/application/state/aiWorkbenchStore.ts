@@ -200,6 +200,10 @@ export function rememberAiWorkbenchConnectionDossier(
 export interface AiWorkbenchSessionMeta {
   pinned?: boolean;
   favorite?: boolean;
+  /** Persisted working folder this AI conversation was built/bound with (stable across terminal cd). */
+  workDir?: string;
+  /** True when the user explicitly assigned the folder (auto-sync must not overwrite it). */
+  manualWorkDir?: boolean;
 }
 
 export function readAiWorkbenchSessionMeta(): Record<string, AiWorkbenchSessionMeta> {

@@ -108,6 +108,10 @@ export interface BuildHistoryTreeInput {
   localLabel: string;
   /** 丢失连接的服务器占位名（i18n）。 */
   lostLabel: string;
+  /** 当前工作台连接的 workDir（用于当前工作台展示的 AI 会话，不影响其他会话）。 */
+  activeWorkDir?: string;
+  /** 当前工作台实际展示的 AI 会话 id（跨终端重连后仍准确，优先于 scope.targetId 判断）。 */
+  activeAiSessionId?: string;
   query?: string;
 }
 
@@ -122,6 +126,8 @@ export function buildHistoryTree(input: BuildHistoryTreeInput): HistoryServerNod
     liveSessionId,
     localLabel,
     lostLabel,
+    activeWorkDir,
+    activeAiSessionId,
     query,
   } = input;
   const q = (query ?? '').trim().toLowerCase();
@@ -180,15 +186,27 @@ export function buildHistoryTree(input: BuildHistoryTreeInput): HistoryServerNod
     if (isCurrent) server.current = true;
 
     // ---- 工作区节点 ----
-    // 隐藏会话没有终端面板上报 lastCwd，dossier.path 通常也没写；连接时探测到的
-    // 工作目录存在 dossier.workDir 里。dossier 的 key 是 sessionId，可能与会话的
-    // targetId（chatScopeId）不同，故再按 hostId 兜底找一次同机的工作目录。
-    const dossierWorkDir = dossier?.workDir || Object.values(dossiers).find(
-      (entry) => entry.kind === 'server' && entry.hostId === hostId && Boolean(entry.workDir),
-    )?.workDir;
+    // 2026-12-30 用户反馈：会话最初在工作目录 multi-agent 构建，后来终端 cd 回
+    // /home/pzhren，历史分组因为先取 lastCwd 变成了「pzhren」。归属应按会话
+    // 绑定的工作目录算，不随终端实时 cwd 漂移；也不再按 hostId 乱抓同机其他
+    // dossier 的 workDir（会把 A 项目目录安到 B 项目的会话头上）。
+    // 远程优先级：当前活跃连接 workDir（仅当前会话）> 会话持久 meta.workDir >
+    // 精确匹配的 dossier.workDir（含重连后 liveSessionId 对应的 dossier）>
+    // 终端初始 pendingInitialCwd > dossier.path > 实时 lastCwd 兜底。
+    const liveDossier = isCurrent && liveSessionId ? dossiers[liveSessionId] : undefined;
+    const exactDossierWorkDir = (dossier?.workDir || liveDossier?.workDir || '').trim();
+    const isActiveChat = activeAiSessionId ? session.id === activeAiSessionId : isCurrent;
+    const curActiveWorkDir = isActiveChat ? (activeWorkDir ?? '').trim() : '';
+    const metaWorkDir = (sessionMeta[session.id]?.workDir ?? '').trim();
+    const remotePath = metaWorkDir
+      || curActiveWorkDir
+      || exactDossierWorkDir
+      || (terminal?.pendingInitialCwd || '').trim()
+      || (dossier?.path || liveDossier?.path || '').trim()
+      || remoteWorkspacePathOf(terminal ?? { lastCwd: '', pendingInitialCwd: '' });
     const rawPath = isLocal
-      ? (connectionPathOf(terminal, dossier) || '')
-      : (remoteWorkspacePathOf(terminal ?? { lastCwd: '', pendingInitialCwd: '' }) || dossierWorkDir || dossier?.path || '');
+      ? (metaWorkDir || connectionPathOf(terminal, dossier) || '')
+      : remotePath;
     // 服务器节点名 = 「分组-服务器名」；把它从工作区名兜底里剔除，
     // 否则没有路径时工作区会显示成和服务器一样的名字，看不出是「工作区」。
     const hostLabels = new Set(

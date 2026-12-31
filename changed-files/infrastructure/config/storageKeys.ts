@@ -70,6 +70,12 @@ export const STORAGE_KEY_VAULT_NOTES_CODE_FONT_SIZE = 'netcatty_vault_notes_code
 /** Inline snippet/script edit panel width (px). */
 export const STORAGE_KEY_SNIPPETS_PANEL_WIDTH = 'netcatty_snippets_panel_width_v1';
 export const STORAGE_KEY_AI_BRANCH_PANEL_WIDTH = 'netcatty_ai_branch_panel_width_v1';
+/** Shared favorite AI/web sites chips list (top web-chat page + workbench right browser). */
+export const STORAGE_KEY_WEB_CHAT_SITES = 'netcatty_webchat_sites';
+/** {x,y,width,height} of the glass branch-chat floating window (device-local). */
+export const STORAGE_KEY_AI_BRANCH_FLOATING_WINDOW = 'netcatty_ai_branch_floating_window_v1';
+/** {width, left} of the Agent squad configuration menu (left/right edge resizable). */
+export const STORAGE_KEY_AI_SQUAD_MENU_SIZE = 'netcatty_ai_squad_menu_size_v1';
 /** Inline vault host/group details panel width (px). */
 export const STORAGE_KEY_VAULT_HOST_PANEL_WIDTH = 'netcatty_vault_host_panel_width_v1';
 /** Inline snippet script editor height (px) in vault edit panel. */

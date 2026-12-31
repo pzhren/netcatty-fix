@@ -222,6 +222,14 @@ export interface SupervisorSdkTurnOptions {
    */
   timeoutMs?: number;
   /**
+   * Pure-classification turns (e.g. 语义模式路由) set this true: the turn must
+   * emit a single JSON answer and must NOT be handed the Netcatty MCP tool
+   * surface or its terminal-operations system context. Under observer mode a
+   * tool-oriented prompt makes the model try denied tools, spin ~20s and often
+   * end with no final text at all (「监管模型返回空结果」). See semanticModeRouter.
+   */
+  noTools?: boolean;
+  /**
    * Encoded CLI session identity (`netcatty-sdk-session:…`) captured from a
    * previous turn — resume that CLI session instead of cold-starting a new
    * one, so prior tool results survive across discussion turns.
@@ -240,6 +248,9 @@ export async function runSupervisorBrainViaSdkAgent(
   onDelta?: (delta: string) => void,
   permissions?: SupervisorSdkTurnPermissions,
   options?: SupervisorSdkTurnOptions,
+  /** Reasoning/thinking stream — used by pure-classification callers whose
+   *  model sometimes emits the final answer only as reasoning. */
+  onThinkingDelta?: (delta: string) => void,
 ): Promise<string> {
   const bridge = getNetcattyBridge() as unknown as {
     aiSdkAgentStream?: (...args: unknown[]) => Promise<{ ok: boolean; error?: unknown }>;
@@ -292,7 +303,7 @@ export async function runSupervisorBrainViaSdkAgent(
       prompt,
       {
         onTextDelta: (delta) => { text += delta; onDelta?.(delta); },
-        onThinkingDelta: () => {},
+        onThinkingDelta: (delta) => { onThinkingDelta?.(delta); },
         onThinkingDone: () => {},
         onToolCall: () => {},
         onToolResult: () => {},
@@ -314,6 +325,7 @@ export async function runSupervisorBrainViaSdkAgent(
       permissions?.defaultTargetSession,
       undefined, // userSkillsContext
       permissions?.permissionMode ?? 'auto',
+      { noTools: options?.noTools === true },
     );
   } finally {
     clearTimeout(timeout);

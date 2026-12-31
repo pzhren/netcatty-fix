@@ -81,6 +81,7 @@ import {
   type SupervisorPendingEcho,
 } from '../../application/state/supervisorOptimisticEcho';
 import { SupervisorExecutionDetails } from './SupervisorExecutionDetails';
+import { LazyMessageResponse } from '../ai-elements/LazyMessageResponse';
 
 const AGENT_BADGE_LIMIT = 18;
 const DETAIL_MESSAGE_LIMIT = 20;
@@ -368,6 +369,12 @@ const AIMonitorMessageRow: React.FC<{ message: ChatMessage; t: (key: string, par
       </div>
       {message.errorInfo ? (
         <p className="whitespace-pre-wrap break-all text-xs text-red-500">{message.errorInfo.message}</p>
+      ) : !isUser && !isTool && message.content ? (
+        // 2026-12-28 用户反馈：AI 监控台会话详情直接显示 Markdown 原文（## / ** 未渲染）。
+        // assistant 正文走与聊天侧栏一致的 Markdown 渲染；用户消息与工具日志保持纯文本。
+        <div className="text-xs leading-relaxed text-foreground/85 [overflow-wrap:anywhere]" data-ai-monitor-markdown="true">
+          <LazyMessageResponse isAnimating={false}>{message.content}</LazyMessageResponse>
+        </div>
       ) : (
         <p className="whitespace-pre-wrap break-all text-xs leading-relaxed text-foreground/80">
           {message.content || message.statusText || t('aiMonitor.noMessageContent')}

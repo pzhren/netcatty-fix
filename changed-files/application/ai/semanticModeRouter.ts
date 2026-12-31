@@ -110,36 +110,155 @@ export function resolveHostAgentForMode(params: {
   return { agent: host, modelId: params.agentModelMap?.[host.id] || '' };
 }
 
+/**
+ * 语义判定的候选主代理列表：配置的主持 agent 优先，其余已启用可用 agent 兜底。
+ *
+ * 2026-12-22 用户要求「根治主代理」：实测某些 host（如 codex app-server +
+ * doubao/auto/medium）observer 下 headless turn 只吐 reasoning 或干脆空结果，
+ * 单次调用会稳定兜底 auto。语义判断仍全部由主代理大模型完成（不退回规则），
+ * 但换一个可用主代理重试就能拿到真实决策。
+ */
+export function resolveSemanticModeHosts(params: {
+  externalAgents: readonly ExternalAgentConfig[] | undefined;
+  agentModelMap: Record<string, string> | undefined;
+  hostAgentId: string | undefined;
+}): HostAgentForMode[] {
+  const candidates = (params.externalAgents ?? []).filter((agent) =>
+    agent.enabled !== false && agent.available !== false);
+  const ordered = [...candidates].sort((a, b) => {
+    const aHost = a.id === params.hostAgentId ? 0 : 1;
+    const bHost = b.id === params.hostAgentId ? 0 : 1;
+    return aHost - bHost;
+  });
+  const seen = new Set<string>();
+  return ordered
+    .filter((agent) => {
+      if (seen.has(agent.id)) return false;
+      seen.add(agent.id);
+      return true;
+    })
+    .map((agent) => ({ agent, modelId: params.agentModelMap?.[agent.id] || '' }));
+}
+
 export interface RequestSemanticModeParams {
   task: string;
+  /** 首选主代理（兼容旧调用方）。 */
   host: HostAgentForMode | null;
+  /** 候选主代理列表（含 host）；逐个尝试直到拿到合法语义决策。 */
+  hosts?: HostAgentForMode[];
   permissionMode?: AIPermissionMode;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
 
 /**
- * Ask the lead agent to decide the execution mode by semantics.
+ * 纯判断 turn 的最大等待预算。此前 25s 超时 + 外部 CLI 冷启动开销 ≈ 30s，
+ * 用户会感觉「点了发送但半分钟没反应」。超时立即兜底 auto 送出，不卡消息。
+ */
+export const SEMANTIC_MODE_TIMEOUT_MS = 8_000;
+
+/**
+ * Ask a main agent to decide the execution mode by semantics.
  * Never throws: on any failure returns the conservative `auto` fallback.
+ *
+ * 流式提前返回：一旦模型吐出的文本已能解析出合法模式 JSON，立刻中止剩余
+ * headless turn 并返回决策，不必等 CLI 收尾/进程退出。语义判断仍由主代理完成。
+ *
+ * 候选兜底（2026-12-22 根治主代理）：某些主代理的 headless turn 在 observer 下
+ * 只吐 reasoning 或返回空结果，单次调用必然兜底 auto。现在并行尝试所有候选，
+ * 任一 agent 给出合法决策即中止其余 turn 并返回；全部失败才保守兜底 auto。
+ * 并行而非串行：避免「逐台超时」把发送又拖回 30s。
  */
 export async function requestSemanticMode(
   params: RequestSemanticModeParams,
 ): Promise<SemanticModeDecision> {
-  if (!params.host) return fallbackModeDecision();
+  const candidates = params.hosts?.length
+    ? params.hosts
+    : (params.host ? [params.host] : []);
+  if (candidates.length === 0) return fallbackModeDecision();
+
+  const raceController = new AbortController();
+  const forwardOuterAbort = () => raceController.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) raceController.abort(params.signal.reason);
+    else params.signal.addEventListener('abort', forwardOuterAbort, { once: true });
+  }
+
+  try {
+    return await new Promise<SemanticModeDecision>((resolve) => {
+      let settled = false;
+      const finish = (decision: SemanticModeDecision | null) => {
+        if (settled) return;
+        settled = true;
+        raceController.abort(); // 取消其余候选 turn
+        resolve(decision ?? fallbackModeDecision());
+      };
+      let remaining = candidates.length;
+      for (const host of candidates) {
+        void decideWithHost(host, {
+          ...params,
+          signal: raceController.signal,
+        }).then((decision) => {
+          if (decision) finish(decision);
+          else if (--remaining === 0) finish(null);
+        }).catch(() => {
+          if (--remaining === 0) finish(null);
+        });
+      }
+    });
+  } finally {
+    params.signal?.removeEventListener('abort', forwardOuterAbort);
+  }
+}
+
+/** One classification attempt against a single main agent. */
+async function decideWithHost(
+  host: HostAgentForMode,
+  params: RequestSemanticModeParams,
+): Promise<SemanticModeDecision | null> {
+  const controller = new AbortController();
+  // text 与 reasoning 都参与解析：部分模型把最终 JSON 只写进 reasoning channel。
+  const early = { decision: null as SemanticModeDecision | null, text: '', thinking: '' };
+  const tryParse = (source: string) => {
+    if (early.decision) return;
+    const parsed = parseSemanticMode(source);
+    if (parsed) {
+      early.decision = parsed;
+      controller.abort();
+    }
+  };
+  const forwardAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) controller.abort(params.signal.reason);
+    else params.signal.addEventListener('abort', forwardAbort, { once: true });
+  }
   try {
     const raw = await runSupervisorBrainViaSdkAgent(
-      params.host.agent,
-      params.host.modelId,
+      host.agent,
+      host.modelId,
       SEMANTIC_MODE_SYSTEM,
       buildSemanticModePrompt(params.task),
-      params.signal,
-      undefined,
-      // 纯判断 turn：只读权限 + 无终端作用域，模型不会去执行任何 Netcatty 工具。
+      controller.signal,
+      (delta) => { early.text += delta; tryParse(early.text); },
+      // 纯判断 turn：只读权限 + 无终端作用域 + 无工具面。
+      // 注入 Netcatty MCP 工具面会让 observer 下的模型尝试被拒工具并空转 ~21s。
       { permissionMode: params.permissionMode ?? 'observer' },
-      { timeoutMs: params.timeoutMs ?? 25_000 },
+      {
+        timeoutMs: params.timeoutMs ?? SEMANTIC_MODE_TIMEOUT_MS,
+        noTools: true,
+      },
+      (delta) => { early.thinking += delta; tryParse(early.thinking); },
     );
-    return parseSemanticMode(raw) ?? fallbackModeDecision();
+    if (early.decision) return early.decision;
+    return parseSemanticMode(raw)
+      ?? parseSemanticMode(early.text)
+      ?? parseSemanticMode(early.thinking);
   } catch {
-    return fallbackModeDecision();
+    // 提前 abort / 超时 / 该 agent 空结果：拿走已解析出的决策，否则交给下一个候选。
+    return early.decision
+      ?? parseSemanticMode(early.text)
+      ?? parseSemanticMode(early.thinking);
+  } finally {
+    params.signal?.removeEventListener('abort', forwardAbort);
   }
 }

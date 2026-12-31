@@ -130,6 +130,8 @@ export default defineConfig(() => {
           'streamdown',
           '@streamdown/cjk',
           '@streamdown/code',
+          '@streamdown/math',
+          'katex',
           'zod',
           // Office in-panel preview (added 2026-12-06) — pre-bundle so the dev
           // optimizer never rebuilds at runtime (safe-delete blocks bulk rm).

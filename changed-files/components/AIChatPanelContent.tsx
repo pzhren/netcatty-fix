@@ -1,5 +1,6 @@
 import React, { type Dispatch, type SetStateAction } from 'react';
-import { AlignJustify, Check, History, Laptop, Plus, ShieldCheck, Sparkles } from 'lucide-react';
+import { AlignJustify, ArrowUpRight, Check, History, Laptop, Plus, ShieldCheck, Sparkles } from 'lucide-react';
+import { useNextStepSuggestions } from '../application/ai/useNextStepSuggestions';
 import {
   Dropdown,
   DropdownContent,
@@ -12,8 +13,7 @@ import type { UserSkillOption } from './ai/userSkillsState';
 import type { AIQuickMessage } from '../infrastructure/ai/quickMessages';
 import { Button } from './ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
-import { AsidePanel } from './ui/aside-panel';
-import { STORAGE_KEY_AI_BRANCH_PANEL_WIDTH } from '../infrastructure/config/storageKeys';
+import BranchChatFloatingWindow from './ai/BranchChatFloatingWindow';
 import { useAgentProfiles } from '../application/state/supervisorProfiles';
 import AgentSelector from './ai/AgentSelector';
 import ChatInput from './ai/ChatInput';
@@ -35,6 +35,7 @@ type Translate = (key: string) => string;
 type ExportFormat = 'md' | 'json' | 'txt';
 type TerminalSessionSummary = {
   sessionId: string;
+  hostId?: string;
   hostname: string;
   label: string;
   connected: boolean;
@@ -93,6 +94,12 @@ interface AIChatPanelContentProps {
   contextUsage?: import('../application/state/useAgentCompactionUi').AgentContextUsage | null;
   inputValue: string;
   setInputValue: (value: string) => void;
+  /** 添加引用片段到输入框上方的引用卡片（ChatGPT 样式 chip）。 */
+  onQuoteText?: (quotedText: string) => void;
+  /** 当前待发送的引用片段卡片列表 */
+  quotedSnippets?: ReadonlyArray<{ id: string; text: string }>;
+  /** 删除某条引用片段卡片 */
+  onRemoveQuotedSnippet?: (id: string) => void;
   handleSend: () => void;
   handleCompact: () => void;
   canCompact?: boolean;
@@ -130,6 +137,24 @@ interface AIChatPanelContentProps {
   hosts?: Host[];
   /** Mention Note: attach a Vault → Notes entry as inline context. */
   onMentionNote?: (note: VaultNote) => void;
+  /** Workspace file @ mention (workbench surfaces only). */
+  workspaceFilesForMention?: Array<{ token: string; path: string }>;
+  onMentionWorkspaceFile?: (file: { token: string; path: string }) => void;
+  /**
+   * IDE-mode working-folder picker (2026-12-24). Only the terminal side panel
+   * provides one; the workbench owns its own working folder.
+   */
+  workspacePicker?: React.ReactNode;
+  /** Shared model pool for @收藏模型 in the @ mention menu. */
+  favoriteModelPool?: import('./ai/ChatInput').FavoriteModelPoolLike[];
+  /**
+   * Provider catalog display names, so @收藏模型 reads exactly like the model
+   * picker row (2026-12-24: "收藏与显示的模型名称不一致").
+   */
+  favoriteModelNames?: import('./ai/ChatInput').FavoriteModelNames;
+  /** Chat mode: attach the file inline AND as a server-sent attachment. */
+  /** Short-label agent registry for inline @mention highlighting in messages. */
+  mentionAgents?: Array<{ id: string; name: string }>;
   onOpenVaultNote?: (noteId: string) => void;
   onOpenVaultHost?: (hostId: string) => void;
   onOpenVaultSection?: (section: 'notes' | 'hosts') => void;
@@ -199,6 +224,9 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
   contextUsage = null,
   inputValue,
   setInputValue,
+  onQuoteText,
+  quotedSnippets,
+  onRemoveQuotedSnippet,
   handleSend,
   handleCompact,
   canCompact = false,
@@ -235,6 +263,12 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
   notes = [],
   hosts = [],
   onMentionNote,
+  workspaceFilesForMention,
+  onMentionWorkspaceFile,
+  workspacePicker,
+  favoriteModelPool,
+  favoriteModelNames,
+  mentionAgents = [],
   onOpenVaultNote,
   onOpenVaultHost,
   onOpenVaultSection,
@@ -286,14 +320,18 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
     }
     return { type: 'builtin' as const, name: 'Catty Agent' };
   }, [currentAgentId, externalAgents]);
+  // @主机 列的是 Vault 已保存的全部主机（与左侧主机列表一致），
+  // 而不是当前已连接的终端会话：之前用 terminalSessions 导致菜单里只有
+  // 「Local Terminal / localhost」，用户无法 @ 其它主机（2026-12-22 用户指出）。
+  // 绿点仅表示该主机当前有活跃会话。
   const mentionHosts = React.useMemo(
-    () => terminalSessions.map((session) => ({
-      sessionId: session.sessionId,
-      hostname: session.hostname,
-      label: session.label,
-      connected: session.connected,
+    () => hosts.map((host) => ({
+      id: host.id,
+      hostname: host.hostname,
+      label: host.label,
+      connected: terminalSessions.some((session) => session.hostId === host.id && session.connected),
     })),
-    [terminalSessions],
+    [hosts, terminalSessions],
   );
   const providerSwitcher = React.useMemo(
     () => (
@@ -323,19 +361,98 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
 
   // Message hover actions: quote the whole message into the composer as a
   // markdown blockquote, or prefill the composer with a user message for editing.
-  const handleQuoteMessageToComposer = React.useCallback(
-    (text: string) => {
-      const quoted = text.split('\n').map((line) => `> ${line}`).join('\n');
-      setInputValue(inputValue ? `${inputValue}\n${quoted}\n` : `${quoted}\n`);
-    },
-    [inputValue, setInputValue],
-  );
+  // ChatMessageList 也是 memo（areMessagesEqual 忽略回调引用变化）。若这里依赖
+  // inputValue 重建回调，按钮闭包会一直停在旧回调上。改用恒定引用 + ref 读最新实现。
+  const quoteTextRef = React.useRef(onQuoteText);
+  quoteTextRef.current = onQuoteText;
+  const quoteFallbackRef = React.useRef({ inputValue, setInputValue });
+  quoteFallbackRef.current = { inputValue, setInputValue };
+  const handleQuoteMessageToComposer = React.useCallback((text: string) => {
+    // 优先走引用卡片 chip（原文即可，卡片本身表达「引用」语义）；无 chip 通道时才退回 blockquote 文本。
+    if (quoteTextRef.current) { quoteTextRef.current(text); return; }
+    const quoted = text.split('\n').map((line) => `> ${line}`).join('\n');
+    const fb = quoteFallbackRef.current;
+    fb.setInputValue(fb.inputValue ? `${fb.inputValue}\n${quoted}\n` : `${quoted}\n`);
+  }, []);
   const handleEditMessagePrefill = React.useCallback(
     (text: string) => {
       setInputValue(text);
     },
     [setInputValue],
   );
+
+  // ── 下一步推荐指令胶囊（2026-12-28 引入；2026-12-29 改大模型生成）──
+  // 助手回复完成后在输入框上方给出下一步指令；点击只填入输入框并聚焦，不自动发送。
+  // 优先调配置的 LLM 直出贴合语境的建议（带缓存/超时），失败兜底本地「下一步」段落提取。
+  const composerAreaRef = React.useRef<HTMLDivElement>(null);
+  const nextStepAnchor = React.useMemo(() => {
+    if (isStreaming || parked) return null;
+    let lastAssistant: ChatMessage | null = null;
+    let precedingUser: ChatMessage | null = null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (!lastAssistant && m.role === 'assistant' && m.content?.trim()) lastAssistant = m;
+      else if (lastAssistant && m.role === 'user') { precedingUser = m; break; }
+    }
+    if (!lastAssistant) return null;
+    return { message: lastAssistant, userText: precedingUser?.content ?? '' };
+  }, [messages, isStreaming, parked]);
+  const nextStepProvider = effectiveActiveProvider ?? cattyConfiguredProviders[0] ?? null;
+  const nextStepModelId = effectiveActiveModelId || nextStepProvider?.defaultModel || '';
+  const { suggestions: nextStepSuggestions, loading: nextStepLoading } = useNextStepSuggestions({
+    enabled: Boolean(nextStepAnchor && !hideMessages),
+    anchorMessageId: nextStepAnchor?.message.id ?? '',
+    userText: nextStepAnchor?.userText ?? '',
+    replyText: nextStepAnchor?.message.content ?? '',
+    provider: nextStepProvider,
+    modelId: nextStepModelId,
+  });
+  const nextStepKey = nextStepAnchor ? `${nextStepAnchor.message.id}:${nextStepAnchor.message.content.length}` : '';
+  const [dismissedNextStepKey, setDismissedNextStepKey] = React.useState('');
+  // Align suggestion pills with the assistant body text / action row left edge
+  // (2026-12-29 user request: 建议的指令和上面的文本对齐).
+  const [nextStepLeftOffset, setNextStepLeftOffset] = React.useState(12);
+  React.useLayoutEffect(() => {
+    if (!nextStepAnchor) return;
+    const measure = () => {
+      const composer = composerAreaRef.current;
+      const panel = composer?.closest('[data-section="ai-chat-panel"]');
+      if (!composer || !panel) return;
+      // Prefer the last assistant message body; fall back to its action row.
+      const bodies = panel.querySelectorAll('.ai-chat-message.is-assistant');
+      const actionRows = panel.querySelectorAll('[data-chat-message-actions-role="assistant"]');
+      const target = bodies[bodies.length - 1] ?? actionRows[actionRows.length - 1];
+      if (!target) return;
+      const offset = target.getBoundingClientRect().left - composer.getBoundingClientRect().left;
+      if (Number.isFinite(offset) && offset >= 0) setNextStepLeftOffset(Math.round(offset));
+    };
+    measure();
+    const panel = composerAreaRef.current?.closest('[data-section="ai-chat-panel"]');
+    const observer = typeof ResizeObserver !== 'undefined' && panel ? new ResizeObserver(measure) : null;
+    if (panel && observer) observer.observe(panel);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [nextStepKey]);
+  const handleNextStepClick = React.useCallback((instruction: string) => {
+    const nextValue = inputValue.trim()
+      ? `${inputValue.replace(/\s+$/, '')}\n${instruction}`
+      : instruction;
+    setInputValue(nextValue);
+    setDismissedNextStepKey(nextStepKey);
+    requestAnimationFrame(() => {
+      const ta = composerAreaRef.current?.querySelector('textarea');
+      if (!ta) return;
+      // Use native setter so ChatInput's React value tracker syncs cleanly.
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(ta, nextValue);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.focus();
+      ta.setSelectionRange(nextValue.length, nextValue.length);
+    });
+  }, [inputValue, nextStepKey, setInputValue]);
 
   // ── 选中文字 → 「添加到对话」浮层（2026-12-10 用户要求）──
   // 用户在消息区拖选一段文字后，在选区旁弹出一个按钮，点击即把该段
@@ -352,13 +469,20 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
       if (!sel || sel.isCollapsed || sel.rangeCount === 0) { clear(); return; }
       const text = sel.toString().trim();
       if (!text) { clear(); return; }
-      // 只处理落在消息区域内的选区，避免误伤输入框/侧栏里的选择
-      const host = document.querySelector(`[${HOST_ATTR}]`);
-      if (!host) { clear(); return; }
+      // 只处理落在消息区域内的选区，避免误伤输入框/侧栏里的选择。
+      // 2026-12-28：工作台内嵌面板与终端侧栏面板可能同时挂载多个宿主，
+      // 原先 document.querySelector 只取第一个宿主，在另一个面板里选文字
+      // 会被误判「不在消息区」而不弹浮层。改为各自向上找最近的宿主。
+      const closestHost = (n: Node | null) => {
+        const el = n && (n.nodeType === 1 ? (n as Element) : n.parentElement);
+        return el?.closest(`[${HOST_ATTR}]`) ?? null;
+      };
       const anchor = sel.anchorNode;
       const focus = sel.focusNode;
-      const inHost = (n: Node | null) => !!n && host.contains(n.nodeType === 1 ? (n as Element) : n.parentElement);
-      if (!inHost(anchor) || !inHost(focus)) { clear(); return; }
+      const host = closestHost(anchor);
+      if (!host || host !== closestHost(focus)) { clear(); return; }
+      const hostRect = host.getBoundingClientRect();
+      if (hostRect.width === 0 || hostRect.height === 0) { clear(); return; }
       // 输入框里的选区不要弹（用户可能在自己打字时选中要替换的文字）
       const closestEditable = (n: Node | null) => {
         const el = n && (n.nodeType === 1 ? (n as Element) : n.parentElement);
@@ -704,6 +828,8 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
                 onOpenVaultNote={onOpenVaultNote}
                 onOpenVaultHost={onOpenVaultHost}
                 onOpenVaultSection={onOpenVaultSection}
+                mentionAgents={mentionAgents}
+                mentionFiles={workspaceFilesForMention}
                 onBranchFromMessage={onBranchFromMessage}
                 onQuoteMessage={handleQuoteMessageToComposer}
                 onEditMessage={handleEditMessagePrefill}
@@ -749,7 +875,38 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
           {/* Input area */}
           {!hideInput && (
             <React.Profiler {...getAIPanelProfilerProps('AIChatPanel.Input')}>
-              <div>
+              <div ref={composerAreaRef} data-ai-panel-composer="true">
+                {nextStepAnchor
+                  && dismissedNextStepKey !== nextStepKey
+                  && (nextStepSuggestions.length > 0 || nextStepLoading) && (
+                    <div
+                      data-ai-next-steps="true"
+                      data-ai-next-steps-loading={nextStepLoading && nextStepSuggestions.length === 0 ? 'true' : 'false'}
+                      className="mb-2 flex flex-col items-start gap-1.5 pr-3"
+                      style={{ paddingLeft: nextStepLeftOffset }}
+                      title={t('ai.chat.nextStepsHint')}
+                    >
+                      {nextStepSuggestions.length === 0 && nextStepLoading ? (
+                        <div className="flex animate-pulse items-center gap-1.5 rounded-full border border-border/35 bg-background/60 px-3 py-1.5 text-xs text-muted-foreground/80">
+                          <Sparkles size={12} />
+                          <span>{t('ai.chat.nextStepsGenerating')}</span>
+                        </div>
+                      ) : (
+                        nextStepSuggestions.map((suggestion) => (
+                          <button
+                            key={suggestion}
+                            type="button"
+                            data-ai-next-step-pill="true"
+                            onClick={() => handleNextStepClick(suggestion)}
+                            className="group flex max-w-full items-center gap-1.5 rounded-full border border-border/45 bg-background/80 px-3 py-1.5 text-left text-xs text-foreground/90 shadow-sm transition-all hover:border-primary/35 hover:bg-accent/25 hover:text-foreground cursor-pointer"
+                          >
+                            <span className="truncate">{suggestion}</span>
+                            <ArrowUpRight size={13} className="shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary" />
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
                 {steerWarning ? (
                   <div role="status" className="mx-3 mb-1.5 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-4 text-amber-600 dark:text-amber-400">
                     {steerWarning}
@@ -763,6 +920,8 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
                   parked={parked}
                   value={inputValue}
                   onChange={setInputValue}
+                  quotedSnippets={quotedSnippets}
+                  onRemoveQuotedSnippet={onRemoveQuotedSnippet}
                   onSend={handleSend}
                   onCompact={handleCompact}
                   canCompact={canCompact}
@@ -787,6 +946,12 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
                   onAddFiles={addFiles}
                   onRemoveFile={removeFile}
                   hosts={mentionHosts}
+                  workspaceFiles={workspaceFilesForMention}
+                  onMentionFile={onMentionWorkspaceFile}
+                  workspacePicker={workspacePicker}
+                  favoriteModelPool={favoriteModelPool}
+                  favoriteModelNames={favoriteModelNames}
+                  mentionAgents={mentionAgents}
                   notes={notes}
                   onMentionNote={onMentionNote}
                   selectedUserSkills={selectedUserSkills}
@@ -807,23 +972,20 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
 
       </div>
 
-      {/* ── Branch sidebar (Codex-style) ── */}
+      {/* ── Branch chat: glass floating window (draggable, resizable, remembered) ── */}
       {!parked && branch?.session && (
-        <AsidePanel
-          open
-          layout="inline"
-          resizable
-          persistWidthStorageKey={STORAGE_KEY_AI_BRANCH_PANEL_WIDTH}
-          resizeAriaLabel={t('ai.chat.branch.resize')}
-          title={t('ai.chat.branch.title')}
+        <BranchChatFloatingWindow
+          title={`${t('ai.chat.branch.title')}`}
           subtitle={branch.session.title || t('ai.chat.untitled')}
           onClose={branch.onClose}
-          dataSection="ai-chat-branch-pane"
-          className="min-w-0"
+          closeLabel={t('ai.chat.branch.close')}
+          resizeLabel={t('ai.chat.branch.resize')}
+          dragLabel={t('ai.chat.branch.drag')}
+          resetLabel={t('ai.chat.branch.resetLayout')}
         >
           <div className="flex min-h-0 flex-1 flex-col">
             {branch.messages.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center px-6 text-center text-xs text-muted-foreground/60">
+              <div className="flex flex-1 items-center justify-center px-6 text-center text-xs text-muted-foreground/70">
                 {t('ai.chat.branch.emptyHint')}
               </div>
             ) : (
@@ -856,7 +1018,7 @@ export const AIChatPanelContent: React.FC<AIChatPanelContentProps> = ({
               />
             )}
           </div>
-        </AsidePanel>
+        </BranchChatFloatingWindow>
       )}
 
       {/* 选中文字后的「添加到对话」浮层：position: fixed，跟随选区坐标 */}

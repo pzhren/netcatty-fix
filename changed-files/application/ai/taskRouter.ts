@@ -151,13 +151,28 @@ export interface MentionAgentLike {
 
 export interface MentionTextSegment {
   text: string;
-  /** True for a resolved @agent or @file token (render in a distinct color). */
+  /** True for a resolved @agent / @file / @host / @note token (render in a distinct color). */
   mention: boolean;
-  /** Which kind of mention this is — used to color agents vs files differently. */
-  kind?: 'agent' | 'file';
+  /** Which kind of mention this is — used to color each mention kind differently. */
+  kind?: 'agent' | 'file' | 'host' | 'note' | 'model';
 }
 
-const MENTION_TOKEN_RE = /(^|\s)@([^\s@，。；！？!?.,]+)/g;
+/** Minimal shapes for @host / @note mention highlighting. */
+export interface MentionHostLike {
+  label: string;
+  hostname?: string;
+}
+
+export interface MentionNoteLike {
+  title: string;
+}
+
+/** Minimal shape for a favorited @model mention. */
+export interface MentionModelLike {
+  token: string;
+}
+
+const MENTION_TOKEN_RE = /(^|[^\w])@([^\s@，。；！？!?.,]+)/g;
 
 /**
  * Short, word-free display token for an agent mention (user 2026-12-06):
@@ -360,13 +375,33 @@ export interface FileMentionTokenAtCaret {
   path: string;
 }
 
-const MENTION_BOUNDARY_BEFORE = /[\s\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]/;
-const MENTION_BOUNDARY_AFTER = /[\s，。；！？!?.,]/;
+// Also allow a preceding word char so adjacent @token@token (no space) both resolve.
+const MENTION_BOUNDARY_BEFORE = /[\s@\u3000-\u303f\uff00-\uffef\u4e00-\u9fff\w.-]/;
+const MENTION_BOUNDARY_AFTER = /[\s@，。；！？!?.,]/;
+
+/**
+ * Boundary rules for @model tokens. Chinese is written without spaces, so
+ * "@GPT帮我检查" and "交给@DeepSeek" must both resolve — the token is split out
+ * of the text. ASCII word chars never touch the token on either side, so an
+ * email address is not mistaken for a mention.
+ *
+ * Highlighting and the supervisor's stage splitter MUST agree on these; a token
+ * that is highlighted but not split (or the reverse) is a silent wrong run.
+ */
+export const MODEL_MENTION_BOUNDARY_BEFORE = /[\s@\u3000-\u303f\uff00-\uffef\u4e00-\u9fff，。；！？!?.,、]/;
+/**
+ * CJK-aware trailing boundary, shared by @model and @file tokens. Chinese is
+ * written without spaces ("@build_ppt_v2.py帮我看看"), so a Chinese character
+ * right after a token must still leave it a single highlightable / atomically
+ * deletable unit. Host / note titles keep the stricter boundary to avoid
+ * matching a short title as a prefix of a longer Chinese phrase.
+ */
+export const TOKEN_MENTION_BOUNDARY_AFTER = /[\s\u3000-\u303f\uff00-\uffef\u4e00-\u9fff，。；！？!?.,、]/;
 
 interface MentionSpan {
   start: number;
   end: number;
-  kind: 'agent' | 'file';
+  kind: 'agent' | 'file' | 'host' | 'note' | 'model';
 }
 
 function findFileMentionSpans(text: string, files: FileMentionLike[]): Array<MentionSpan & { file: FileMentionLike }> {
@@ -382,7 +417,7 @@ function findFileMentionSpans(text: string, files: FileMentionLike[]): Array<Men
       const before = idx > 0 ? value[idx - 1] : '';
       const after = value[idx + needle.length] ?? '';
       const okBefore = !before || MENTION_BOUNDARY_BEFORE.test(before);
-      const okAfter = !after || MENTION_BOUNDARY_AFTER.test(after);
+      const okAfter = !after || TOKEN_MENTION_BOUNDARY_AFTER.test(after);
       if (okBefore && okAfter) {
         spans.push({ start: idx, end: idx + needle.length, kind: 'file', file });
       }
@@ -409,6 +444,7 @@ export function splitMentionSegments(
   text: string,
   agents: MentionAgentLike[],
   files: FileMentionLike[],
+  extras?: { hosts?: MentionHostLike[]; notes?: MentionNoteLike[]; models?: MentionModelLike[] },
 ): MentionTextSegment[] {
   const value = text ?? '';
   const spans: MentionSpan[] = [];
@@ -421,6 +457,43 @@ export function splitMentionSegments(
     }
   }
   for (const span of findFileMentionSpans(value, files ?? [])) spans.push(span);
+  // @host / @note tokens are also highlighted as a single unit with a background
+  // color (2026-12-23 user request: all @ content must be visually distinct).
+  // Longer tokens win overlaps so e.g. a note titled like a host is not split.
+  const extraTokens: Array<{ token: string; kind: 'host' | 'note' | 'model' }> = [];
+  for (const host of extras?.hosts ?? []) {
+    const label = (host?.label ?? host?.hostname ?? '').trim();
+    if (label) extraTokens.push({ token: label, kind: 'host' });
+  }
+  for (const note of extras?.notes ?? []) {
+    const title = (note?.title ?? '').trim();
+    if (title) extraTokens.push({ token: title, kind: 'note' });
+  }
+  for (const model of extras?.models ?? []) {
+    const token = (model?.token ?? '').trim();
+    if (token) extraTokens.push({ token, kind: 'model' });
+  }
+  for (const extra of extraTokens) {
+    const needle = `@${extra.token}`;
+    // @model uses its own boundaries (shared with the supervisor stage
+    // splitter) so "@GPT帮我检查" is highlighted exactly when it is split.
+    const boundaryBefore = extra.kind === 'model' ? MODEL_MENTION_BOUNDARY_BEFORE : MENTION_BOUNDARY_BEFORE;
+    const boundaryAfter = extra.kind === 'model'
+      ? TOKEN_MENTION_BOUNDARY_AFTER
+      : MENTION_BOUNDARY_AFTER;
+    let from = 0;
+    let idx: number;
+    while ((idx = value.indexOf(needle, from)) !== -1) {
+      const before = idx > 0 ? value[idx - 1] : '';
+      const after = value[idx + needle.length] ?? '';
+      const okBefore = !before || boundaryBefore.test(before);
+      const okAfter = !after || boundaryAfter.test(after);
+      if (okBefore && okAfter) {
+        spans.push({ start: idx, end: idx + needle.length, kind: extra.kind });
+      }
+      from = idx + needle.length;
+    }
+  }
   if (!spans.length) return [{ text: value, mention: false }];
 
   spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
@@ -442,6 +515,42 @@ export function splitMentionSegments(
   return segments.length ? segments : [{ text: value, mention: false }];
 }
 
+/**
+ * Move the caret across a whole @mention token with Left/Right arrow keys.
+ *
+ * 2026-12-23 user request: "@的短语应该作为整体出现，左右键移动直接移动到
+ * @主体前后，而不是中间文本". Returns the new caret position when the arrow
+ * would enter a resolved mention token, otherwise `null` (let the browser move
+ * one character normally). Adjacent tokens without a separating space are
+ * handled as separate whole units.
+ */
+export function moveCaretAcrossMention(params: {
+  text: string;
+  caret: number;
+  direction: 'left' | 'right';
+  agents: MentionAgentLike[];
+  files: FileMentionLike[];
+  extras?: { hosts?: MentionHostLike[]; notes?: MentionNoteLike[]; models?: MentionModelLike[] };
+}): number | null {
+  const { text, caret, direction, agents, files, extras } = params;
+  const segments = splitMentionSegments(text, agents, files, extras);
+  let offset = 0;
+  const spans: Array<{ start: number; end: number }> = [];
+  for (const segment of segments) {
+    if (segment.mention) spans.push({ start: offset, end: offset + segment.text.length });
+    offset += segment.text.length;
+  }
+  for (const span of spans) {
+    if (direction === 'left' && caret > span.start && caret <= span.end + (text[span.end] === ' ' ? 1 : 0)) {
+      return span.start;
+    }
+    if (direction === 'right' && caret >= span.start - (text[span.start - 1] === ' ' ? 1 : 0) && caret < span.end) {
+      return span.end;
+    }
+  }
+  return null;
+}
+
 /** Find a *resolved* @file token adjacent to the caret for atomic deletion. */
 export function findFileMentionTokenAtCaret(
   text: string,
@@ -452,6 +561,35 @@ export function findFileMentionTokenAtCaret(
   for (const span of findFileMentionSpans(value, files ?? [])) {
     const endWithSpace = value[span.end] === ' ' ? span.end + 1 : span.end;
     if (caret > span.start && caret <= endWithSpace) {
+      return { start: span.start, end: endWithSpace, token: span.file.token, path: span.file.path };
+    }
+  }
+  return null;
+}
+
+/**
+ * Find the *resolved* @file token that encloses `caret`, including the trailing
+ * space that follows a picked token.
+ *
+ * 2026-12-23 (user request: show @mentions inline in the message text instead of
+ * a separate chip): the textarea keeps the token as ordinary text, so a
+ * Backspace right after a token must delete the WHOLE token, not just the
+ * trailing space. The previous file-only cursor helper required the caret to be
+ * strictly after the token start (caret > start), so placing the caret between
+ * the token and its space (common when re-editing, or after IME composition)
+ * silently fell through to a character-wise delete — the token stayed and only
+ * the space disappeared.
+ */
+export function findFileMentionTokenAtCaretInclusive(
+  text: string,
+  files: FileMentionLike[],
+  caret: number,
+): FileMentionTokenAtCaret | null {
+  const value = text ?? '';
+  if (!value || !files?.length) return null;
+  for (const span of findFileMentionSpans(value, files)) {
+    const endWithSpace = value[span.end] === ' ' ? span.end + 1 : span.end;
+    if (caret >= span.start && caret <= endWithSpace) {
       return { start: span.start, end: endWithSpace, token: span.file.token, path: span.file.path };
     }
   }
@@ -469,4 +607,79 @@ export function resolveFileMentionPaths(text: string, files: FileMentionLike[]):
     if (!seen.has(span.file.path)) { seen.add(span.file.path); paths.push(span.file.path); }
   }
   return paths;
+}
+
+export interface MentionSpanAtCaret {
+  /** Index of the leading `@`. */
+  start: number;
+  /** Index just after the last token character (trailing space included). */
+  end: number;
+  /** Index just after the last token character (trailing space NOT included). */
+  tokenEnd: number;
+  token: string;
+  kind: 'agent' | 'file' | 'host' | 'note' | 'model';
+}
+
+/**
+ * Find ANY resolved @mention adjacent to the caret for atomic deletion
+ * (2026-12-24 user request: "@的内容应该作为整体方便删除和修改").
+ *
+ * `splitMentionSegments` is the single source of truth — it is the same
+ * function that paints the colored highlight, so a token is deletable as one
+ * unit exactly when the user sees it as one colored block. Works for
+ * agent / file / host / note / model, unlike the earlier agent-only / file-only
+ * helpers. `inclusive` decides whether a caret strictly inside the token also
+ * selects it (used for selection-replacement / double-click).
+ */
+export function findMentionAtCaret(params: {
+  text: string;
+  caret: number;
+  agents: MentionAgentLike[];
+  files: FileMentionLike[];
+  extras?: { hosts?: MentionHostLike[]; notes?: MentionNoteLike[]; models?: MentionModelLike[] };
+  /** Backspace/Delete only triggers when the caret sits at a boundary. */
+  inclusive?: boolean;
+}): MentionSpanAtCaret | null {
+  const { text, caret, agents, files, extras, inclusive = false } = params;
+  const value = text ?? '';
+  if (!value) return null;
+  const segments = splitMentionSegments(value, agents, files, extras);
+  let offset = 0;
+  for (const segment of segments) {
+    const start = offset;
+    const tokenEnd = offset + segment.text.length;
+    const end = value[tokenEnd] === ' ' ? tokenEnd + 1 : tokenEnd;
+    offset = tokenEnd;
+    if (!segment.mention) continue;
+    // Caret after the token (or after its trailing space) → deleting backwards
+    // should eat the whole block. Caret at/before the token start → deleting
+    // forwards should eat the whole block.
+    const atEnd = caret === tokenEnd || caret === end;
+    const atStart = caret === start;
+    const inside = caret > start && caret < tokenEnd;
+    if (atEnd || atStart || (inclusive && inside)) {
+      return {
+        start,
+        end,
+        tokenEnd,
+        token: segment.text,
+        kind: segment.kind ?? 'agent',
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Find the whole @mention token under a double-click position so editing
+ * selects the entire block rather than a single word inside it.
+ */
+export function findMentionAtOffset(params: {
+  text: string;
+  offset: number;
+  agents: MentionAgentLike[];
+  files: FileMentionLike[];
+  extras?: { hosts?: MentionHostLike[]; notes?: MentionNoteLike[]; models?: MentionModelLike[] };
+}): MentionSpanAtCaret | null {
+  return findMentionAtCaret({ ...params, caret: params.offset, inclusive: true });
 }

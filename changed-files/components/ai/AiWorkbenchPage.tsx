@@ -13,6 +13,7 @@
  */
 
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Folder, FolderOpen, Laptop, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Plug, Search, Send, Server, Star, Unlink, X } from 'lucide-react';
 import AIChatSidePanel from '../AIChatSidePanel';
 import { toast } from '../ui/toast';
@@ -21,7 +22,14 @@ import { canJoinSquad } from './agentSendEligibility';
 import { useAgentDetection } from '../../application/state/agentDetectionStore';
 import { revokeLocalShell, toggleLocalShellGrant, useLocalShellGrant } from '../../application/state/localShellGrant';
 import { selectDraftForAgentSwitch } from '../../application/state/aiDraftState';
-import { readComposerModelPrefs, rememberComposerRecentModel, toggleComposerPinnedModel } from '../../infrastructure/ai/composerModelPrefs';
+import { readComposerModelPrefs, rememberComposerRecentModel, subscribeComposerModelPrefs, toggleComposerPinnedModel } from '../../infrastructure/ai/composerModelPrefs';
+import { STORAGE_KEY_AI_SQUAD_MENU_SIZE } from '../../infrastructure/config/storageKeys';
+import {
+  SQUAD_MENU_DEFAULT_WIDTH,
+  parseSquadMenuBox,
+  resizeSquadMenuBox,
+  type SquadMenuBox,
+} from './squadMenuResize';
 import type { ComposerModelPrefEntry, ComposerModelPrefs } from '../../infrastructure/ai/composerPicker';
 import { sanitizeContextWindow } from '../../infrastructure/ai/contextCompaction';
 import { AIConfigContext, AIStateProvider } from '../terminalLayer/TerminalLayerSupport';
@@ -63,6 +71,7 @@ import {
   buildHistoryTree,
   hostDisplayLabel,
   isFolderMenuGroupCollapsed,
+  workspaceNameOf,
   HISTORY_TREE_COLLAPSE_KEY,
   type HistoryCollapseState,
   type HistoryServerNode,
@@ -79,9 +88,11 @@ import { getAgentModelPresets } from '../../infrastructure/ai/types';
 import { useDynamicAgentModelsVersion, refreshExternalModelCatalog } from '../../infrastructure/ai/externalModelCatalog';
 import type { ExternalAgentConfig } from '../../infrastructure/ai/types';
 import { readHostCollabConfig, writeHostCollabConfig } from '../../infrastructure/ai/hostCollab';
-import { readGlobalAgentModels } from '../../infrastructure/ai/globalAgentModels';
+import { readGlobalAgentModels, writeGlobalAgentModel } from '../../infrastructure/ai/globalAgentModels';
 import type { HostCollabConfig } from '../../infrastructure/ai/hostCollab';
-import { classifyTaskMode, parseAgentMention, getAgentMentionLabel, splitMentionSegments, normalizeAgentMentionText, findAgentMentionTokenAtCaret, findFileMentionTokenAtCaret, resolveFileMentionPaths, type FileMentionLike } from '../../application/ai/taskRouter';
+import { classifyTaskMode, parseAgentMention, getAgentMentionLabel, splitMentionSegments, normalizeAgentMentionText, findAgentMentionTokenAtCaret, findFileMentionTokenAtCaret, findFileMentionTokenAtCaretInclusive, moveCaretAcrossMention, findMentionAtCaret, findMentionAtOffset, resolveFileMentionPaths, type FileMentionLike, type MentionModelLike } from '../../application/ai/taskRouter';
+import { resolveFavoriteModels, getModelMentionLabel, type FavoriteModelEntry } from '../../application/ai/modelMention';
+import { useProviderModelNames } from './useProviderModelNames';
 import {
   SQUAD_PROPOSAL_SYSTEM,
   buildSquadProposalPrompt,
@@ -93,16 +104,21 @@ import { runSupervisorBrainViaSdkAgent } from '../../application/state/superviso
 import {
   requestSemanticMode,
   resolveHostAgentForMode,
+  resolveSemanticModeHosts,
   type SemanticMode,
 } from '../../application/ai/semanticModeRouter';
+import { MentionGroupedMenu, type MentionGroupSpec, type MentionGroupedMenuHandle } from './MentionGroupedMenu';
 import { MentionHighlightOverlay, MENTION_COMPOSER_METRICS } from './MentionHighlightOverlay';
 import { ModeConfirmCard } from './ModeConfirmCard';
 import { WebViewerPanel } from './WebViewerPanel';
 import { DEFAULT_WEBVIEWER_URL } from './panelTools';
+import { OPEN_WEB_IN_SIDEBAR_EVENT } from '../../application/ai/chatLinkRouting';
 import { AgentModelOverrides } from './AgentModelOverrides';
 import AgentIconBadge, { AgentIdIconBadge } from './AgentIconBadge';
 import { AgentModelBottomBar } from './AgentModelBottomBar';
 import { AgentModelPicker } from './AgentModelPicker';
+import { AgentEffortPicker } from './AgentEffortPicker';
+import { useAgentEffort } from './useAgentEffort';
 import { officePreviewIconOf, officePreviewKindOf, OfficePreviewInline } from './OfficePreviewPanel';
 import {
   activateOfficePreview,
@@ -114,6 +130,8 @@ import {
 import { WorkspaceFilePicker } from './WorkspaceFilePicker';
 import {
   buildWorkspaceContextText,
+  buildWorkspaceContextTextWithContents,
+  splitWorkspaceContextText,
   joinWorkspacePath,
   relativeWorkspacePath,
   type WorkspaceDirEntry,
@@ -243,10 +261,80 @@ interface WorkbenchAiBridge {
     filterPrefix?: string,
     limit?: number,
   ) => Promise<{ success: boolean; entries: DirEntry[] }>;
+  /** 读取上下文文件正文（2026-12-22：@file 上下文直接内嵌内容，见 submit）。 */
+  openSftpForSession?: (sessionId: string, options?: Record<string, unknown>) => Promise<string>;
+  readSftp?: (sftpId: string, path: string, encoding?: string) => Promise<string>;
+  closeSftp?: (sftpId: string) => Promise<void>;
+  readLocalFile?: (path: string, options?: { maxBytes?: number }) => Promise<ArrayBuffer>;
 }
 
 function getFolderBridge(): WorkbenchAiBridge | undefined {
   return (window as unknown as { netcatty?: WorkbenchAiBridge }).netcatty;
+}
+
+// 📎 @上下文 / ＋附件：正文内嵌上限（2026-12-22）。只给路径对「本地外部 CLI
+// 读远端文件」「cwd 不是工作文件夹」两类场景无效，所以直接把可读文本塞进消息；
+// 用字符/字节双上限兜住大文件，超出部分标注 truncated，避免撑爆上下文窗口。
+const WORKSPACE_CONTEXT_MAX_FILE_CHARS = 12_000;
+const WORKSPACE_CONTEXT_MAX_TOTAL_CHARS = 32_000;
+const WORKSPACE_CONTEXT_MAX_READ_BYTES = 64 * 1024;
+
+interface WorkspaceFileContent {
+  text: string;
+  truncated: boolean;
+}
+
+async function readWorkspaceFileContents(
+  bridge: WorkbenchAiBridge | undefined,
+  target: { isRemote: boolean; sessionId?: string },
+  fullPaths: string[],
+): Promise<Map<string, WorkspaceFileContent>> {
+  const result = new Map<string, WorkspaceFileContent>();
+  if (!bridge || fullPaths.length === 0) return result;
+  let sftpId: string | null = null;
+  let used = 0;
+  try {
+    if (target.isRemote && target.sessionId && bridge.openSftpForSession) {
+      try {
+        sftpId = await bridge.openSftpForSession(target.sessionId);
+      } catch {
+        sftpId = null;
+      }
+    }
+    for (const full of fullPaths) {
+      const remaining = WORKSPACE_CONTEXT_MAX_TOTAL_CHARS - used;
+      if (remaining <= 0) break;
+      try {
+        let raw = '';
+        let hitByteCap = false;
+        if (target.isRemote) {
+          if (!sftpId || !bridge.readSftp) continue;
+          const value = await bridge.readSftp(sftpId, full);
+          raw = typeof value === 'string' ? value : '';
+        } else if (bridge.readLocalFile) {
+          const buffer = await bridge.readLocalFile(full, { maxBytes: WORKSPACE_CONTEXT_MAX_READ_BYTES });
+          if (buffer) {
+            hitByteCap = buffer.byteLength >= WORKSPACE_CONTEXT_MAX_READ_BYTES;
+            raw = new TextDecoder().decode(buffer);
+          }
+        }
+        if (!raw) continue;
+        // Binary files (NUL byte) stay path-only; they are not useful as text context.
+        if (raw.includes('\u0000')) continue;
+        const limit = Math.min(WORKSPACE_CONTEXT_MAX_FILE_CHARS, remaining);
+        const text = raw.length > limit ? raw.slice(0, limit) : raw;
+        result.set(full, { text, truncated: raw.length > limit || hitByteCap });
+        used += text.length;
+      } catch {
+        /* unreadable file: keep the path-only mention */
+      }
+    }
+  } finally {
+    if (sftpId && bridge.closeSftp) {
+      try { await bridge.closeSftp(sftpId); } catch { /* best-effort */ }
+    }
+  }
+  return result;
 }
 
 export interface AiWorkbenchPageProps {
@@ -346,6 +434,8 @@ const WorkbenchFolderPanel: React.FC<{
   onBrowseWeb: () => void;
   /** Web viewer open state (null = closed). Rendered inline as a panel tab. */
   webViewer: string | null;
+  /** Bumped on every chat-link open so re-clicking the same URL still activates browser tab. */
+  webViewerNavSeq?: number;
   onCloseWebViewer: () => void;
   /** Inline document-preview tabs shared with the global preview bridge. */
   previewTabs: { path: string; name: string }[];
@@ -357,12 +447,14 @@ const WorkbenchFolderPanel: React.FC<{
   onOpenLocalPath: (fullPath: string, name?: string) => void;
   /** Download a remote file to temp and open it locally. */
   onOpenRemoteFile: (fullPath: string, name: string) => Promise<void>;
+  /** Right-click a workspace file → "Add to chat" (2026-12-22 user request). */
+  onAddFileToChat?: (fullPath: string, name: string) => void;
   /** ↔️ Drag-to-resize: persisted panel width and drag handlers. */
   panelWidth: number;
   panelResizing: boolean;
   onPanelResizeStart: (event: React.PointerEvent<HTMLDivElement>) => void;
   onPanelResizeReset: () => void;
-}> = ({ t, hosts, sessions, collapsed, onToggleCollapsed, connection, onBrowseWeb, webViewer, onCloseWebViewer, previewTabs, previewActivePath, onSelectPreview, onClosePreview, onCloseAllPreviews, onOpenLocalPath, onOpenRemoteFile, panelWidth, panelResizing, onPanelResizeStart, onPanelResizeReset }) => {
+}> = ({ t, hosts, sessions, collapsed, onToggleCollapsed, connection, onBrowseWeb, webViewer, webViewerNavSeq = 0, onCloseWebViewer, previewTabs, previewActivePath, onSelectPreview, onClosePreview, onCloseAllPreviews, onOpenLocalPath, onOpenRemoteFile, onAddFileToChat, panelWidth, panelResizing, onPanelResizeStart, onPanelResizeReset }) => {
   const boundSession = resolveBoundSession(connection, sessions);
   // Single tab bar: folder / browser / document previews. Opening a preview
   // auto-activates its tab; closing falls back to the folder tab.
@@ -379,7 +471,7 @@ const WorkbenchFolderPanel: React.FC<{
   }, [previewActivePath]);
   useEffect(() => {
     if (webViewer) setActivePanelTab('browser');
-  }, [webViewer]);
+  }, [webViewer, webViewerNavSeq]);
   // Keep the active tab valid when its source disappears.
   useEffect(() => {
     if (panelTabs.length && !panelTabs.some((tab) => tab.key === activePanelTab)) {
@@ -389,6 +481,21 @@ const WorkbenchFolderPanel: React.FC<{
   const activePreviewFile = previewTabs.find((tab) => tab.path === previewActivePath) ?? null;
   const [path, setPath] = useState('~');
   const [entries, setEntries] = useState<DirEntry[]>([]);
+  // 工作区文件右键菜单（2026-12-22）：只提供「添加到对话」，避免误触左键预览。
+  const [fileContextMenu, setFileContextMenu] = useState<{ x: number; y: number; fullPath: string; name: string } | null>(null);
+  useEffect(() => {
+    if (!fileContextMenu) return;
+    const close = () => setFileContextMenu(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('click', close);
+    window.addEventListener('contextmenu', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('contextmenu', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [Boolean(fileContextMenu)]);
   const [listing, setListing] = useState(false);
   // 🆕 Files that appeared in a browsed directory while the workbench was
   // connected — likely produced by the running AI task. Click opens the file.
@@ -646,7 +753,7 @@ const WorkbenchFolderPanel: React.FC<{
 
       {activePanelTab === 'browser' && webViewer ? (
         <div className="min-h-0 flex-1" data-ai-workbench-inline-webviewer="true">
-          <WebViewerPanel t={t} initialUrl={webViewer} onClose={onCloseWebViewer} inline />
+          <WebViewerPanel t={t} initialUrl={webViewer} navSeq={webViewerNavSeq} onClose={onCloseWebViewer} inline />
         </div>
       ) : activePanelTab.startsWith('preview:') && activePreviewFile ? (
         <div className="flex min-h-0 flex-1 flex-col" data-ai-workbench-inline-preview="true">
@@ -781,6 +888,12 @@ const WorkbenchFolderPanel: React.FC<{
                               onOpenLocalPath(childPath, entry.name);
                             }
                           }}
+                          onContextMenu={(e) => {
+                            if (isDir || !onAddFileToChat) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setFileContextMenu({ x: e.clientX, y: e.clientY, fullPath: childPath, name: entry.name });
+                          }}
                           title={isDir ? childPath : t('aiWorkbench.openFileHint')}
                         >
                           {isDir
@@ -797,6 +910,35 @@ const WorkbenchFolderPanel: React.FC<{
           </>
         )}
       </div>
+      )}
+      {fileContextMenu && onAddFileToChat && createPortal(
+        <>
+          <div className="fixed inset-0 z-[999]" onClick={() => setFileContextMenu(null)} />
+          <div
+            role="menu"
+            data-ai-workbench-file-context-menu="true"
+            className="fixed z-[1000] min-w-[150px] rounded-lg border border-border bg-popover p-1 shadow-lg"
+            style={{
+              left: Math.max(4, Math.min(fileContextMenu.x, window.innerWidth - 170)),
+              top: Math.max(4, Math.min(fileContextMenu.y, window.innerHeight - 48)),
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-ai-workbench-add-file-to-chat="true"
+              onClick={() => {
+                onAddFileToChat(fileContextMenu.fullPath, fileContextMenu.name);
+                setFileContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-[12px] text-foreground hover:bg-muted"
+            >
+              <span className="shrink-0">💬</span>
+              <span className="truncate">{t('aiWorkbench.addFileToChat')}</span>
+            </button>
+          </div>
+        </>,
+        document.body,
       )}
     </div>
   );
@@ -954,6 +1096,8 @@ const WorkbenchLeftRail: React.FC<{
   onToggleFavorite: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => void;
   onRenameSession: (sessionId: string, title: string) => void;
+  onMoveSessionFolder: (sessionId: string, workDir: string) => void;
+  getFolderCandidates: (sessionId: string) => string[];
   onOpenMarketplace: () => void;
 }> = ({
   t,
@@ -968,6 +1112,8 @@ const WorkbenchLeftRail: React.FC<{
   onToggleFavorite,
   onDeleteSession,
   onRenameSession,
+  onMoveSessionFolder,
+  getFolderCandidates,
   onOpenMarketplace,
 }) => {
   const [sectionOrder, setSectionOrder] = useState<RailSectionId[]>(() => readRailSectionOrder());
@@ -1014,6 +1160,18 @@ const WorkbenchLeftRail: React.FC<{
     setRenamingId(null);
     if (!id) return;
     if (title) onRenameSession(id, title);
+  };
+  // 📁 Inline move-session-to-folder: manual assignment wins over auto sync.
+  const [movingFolderId, setMovingFolderId] = useState<string | null>(null);
+  const [folderDraft, setFolderDraft] = useState('');
+  const startMoveFolder = (sessionId: string, currentDir: string) => {
+    setMovingFolderId(sessionId);
+    setFolderDraft(currentDir === '~' ? '' : currentDir);
+  };
+  const commitMoveFolder = (sessionId: string) => {
+    const dir = folderDraft.trim();
+    setMovingFolderId(null);
+    if (dir) onMoveSessionFolder(sessionId, dir);
   };
   // 🔄 Cross-instance chat sync toggle (editor sidebar ⇄ workbench tab).
   const [chatSyncEnabled, setChatSyncEnabled] = useChatSyncEnabled();
@@ -1305,6 +1463,48 @@ const WorkbenchLeftRail: React.FC<{
                                   </li>
                                 );
                               }
+                              if (movingFolderId === session.id) {
+                                const candidates = getFolderCandidates(session.id);
+                                return (
+                                  <li key={session.id} className="rounded border border-primary/30 bg-background p-1.5" data-ai-workbench-move-folder-box={session.id}>
+                                    <input
+                                      autoFocus
+                                      data-ai-workbench-move-folder-input={session.id}
+                                      value={folderDraft}
+                                      onChange={(event) => setFolderDraft(event.target.value)}
+                                      onKeyDown={(event) => {
+                                        if (event.key === 'Enter') { event.preventDefault(); commitMoveFolder(session.id); }
+                                        else if (event.key === 'Escape') { event.preventDefault(); setMovingFolderId(null); }
+                                      }}
+                                      placeholder={t('aiWorkbench.historyMoveFolderPlaceholder')}
+                                      className="w-full rounded border border-primary/40 bg-background px-1.5 py-1 text-[11px] outline-none"
+                                    />
+                                    {candidates.length > 0 && (
+                                      <div className="mt-1 flex flex-wrap gap-1">
+                                        {candidates.slice(0, 6).map((dir) => (
+                                          <button
+                                            key={dir}
+                                            type="button"
+                                            onClick={() => { setFolderDraft(dir); }}
+                                            title={dir}
+                                            className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground hover:bg-primary/15"
+                                          >
+                                            📁 {workspaceNameOf(dir)}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div className="mt-1 flex justify-end gap-1.5 text-[10px]">
+                                      <button type="button" onClick={() => setMovingFolderId(null)} className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-muted">
+                                        {t('aiWorkbench.historyMoveFolderCancel')}
+                                      </button>
+                                      <button type="button" data-ai-workbench-move-folder-ok={session.id} onClick={() => commitMoveFolder(session.id)} className="rounded bg-primary px-1.5 py-0.5 text-primary-foreground">
+                                        {t('aiWorkbench.historyMoveFolderOk')}
+                                      </button>
+                                    </div>
+                                  </li>
+                                );
+                              }
                               return (
                                 <li key={session.id} className="group relative">
                                   <button
@@ -1325,6 +1525,18 @@ const WorkbenchLeftRail: React.FC<{
                                     <span className="min-w-0 flex-1 truncate text-[11px]">{session.title}</span>
                                   </button>
                                   <span className="absolute right-1 top-1 hidden gap-0.5 group-hover:flex">
+                                    <button
+                                      type="button"
+                                      data-ai-workbench-history-folder={session.id}
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        startMoveFolder(session.id, meta.workDir || workspace.path || '');
+                                      }}
+                                      className="rounded bg-background p-0.5 text-muted-foreground shadow-sm hover:text-foreground"
+                                      title={t('aiWorkbench.historyMoveFolder')}
+                                    >
+                                      📁
+                                    </button>
                                     <button
                                       type="button"
                                       data-ai-workbench-history-rename={session.id}
@@ -2614,7 +2826,12 @@ export const FolderConnectorMenu: React.FC<{
               <span className="h-6 w-[3px] rounded-full bg-border transition-colors group-hover:bg-primary/60" />
             </div>
           )}
-          <div data-ai-workbench-folder-right="true" className="order-1 flex min-w-0 flex-col border-r border-border">
+          {/* 单栏（未连接）时必须给本栏一个确定高度上限 + min-h-0：columns 只有
+              max-h-[21rem]（grid 行 auto，item 默认 min-height:auto 会被内容撑破），
+              若 right 不限高，hostlist 的 flex-1 会拿到内容全高、clientH==scrollH
+              不产生滚动条，最终被外层 overflow-hidden 硬裁 → 用户「无法向下滑动」。
+              双栏时 columns 已是 h-[23rem] 固定高度，right 不能加 max-h（会覆盖 23rem）。 */}
+          <div data-ai-workbench-folder-right="true" className={`order-1 flex min-w-0 flex-col border-r border-border ${hasConnectionContext ? '' : 'max-h-[21rem] min-h-0'}`}>
           {/* 同一层级并排的两个连接入口（2026-12-10 用户要求）：
               「连接服务器」与「连接本地文件夹」不再上下分栏、不再夹着主机列表。 */}
           <div className="grid grid-cols-2 gap-2 border-b border-border p-2" data-ai-workbench-connect-actions="true">
@@ -2829,7 +3046,8 @@ export const FolderConnectorMenu: React.FC<{
           </div>
           </div>
           </div>
-          {/* ↔️ 右下角宽度把手：拖动改弹窗宽度，双击复位到默认宽度。 */}
+          {/* ↔️ 右下角宽度把手：拖动改弹窗宽度，双击复位到默认宽度。
+              底色必须不透明（2026-12-22 用户要求）：半透明 bg-muted/30 会让下方主机行透出来，像边框被穿透。 */}
           <div
             data-ai-workbench-folder-resizer="true"
             role="separator"
@@ -2838,7 +3056,7 @@ export const FolderConnectorMenu: React.FC<{
             onPointerDown={(event) => beginPointerDrag(event, 'x')}
             onDoubleClick={(event) => { event.preventDefault(); event.stopPropagation(); resetMenuWidth(); }}
             data-resizing={isMenuResizing ? 'true' : 'false'}
-            className="relative z-30 flex h-4 shrink-0 cursor-ew-resize items-center justify-end gap-1 border-t border-border bg-muted/30 px-2 text-[9px] text-muted-foreground/60 hover:bg-primary/5 hover:text-primary"
+            className="relative z-30 flex h-4 shrink-0 cursor-ew-resize items-center justify-end gap-1 border-t border-border bg-muted px-2 text-[9px] text-muted-foreground/60 hover:bg-accent hover:text-primary"
           >
             <span className="tabular-nums">{menuWidth}px</span>
             <span className="leading-none tracking-tighter">⋰⋰</span>
@@ -2894,6 +3112,8 @@ const WorkbenchWelcome: React.FC<{
    *  offer real model choices for the built-in Catty agent. */
   providers: ProviderConfig[];
   activeModelId?: string;
+  /** True when the workbench's active agent is Catty (provider-backed models). */
+  isCattyWorkbench: boolean;
 }> = ({
   t,
   connectedLabel,
@@ -2929,9 +3149,11 @@ const WorkbenchWelcome: React.FC<{
   onAgentSelect,
   providers,
   activeModelId,
+  isCattyWorkbench,
 }) => {
   const { detectedIds } = useAgentDetection();
   const [draft, setDraft] = useState('');
+  const contextSubmitBusyRef = useRef(false);
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const mentionMirrorRef = useRef<HTMLDivElement | null>(null);
@@ -2939,12 +3161,53 @@ const WorkbenchWelcome: React.FC<{
   // Files picked via the @ menu. The token shown after @ is the basename; the
   // full path is kept here so submit can rebuild workspace-relative context.
   const [fileMentions, setFileMentions] = useState<FileMentionLike[]>([]);
-  // Only paint the transparent-textarea mirror when a resolved @agent/@file
+  // 2026-12-25：@收藏模型 —— 与 IDE 侧栏 / 监督控制台同一份 pinned 收藏与
+  // 同一套 provider 目录显示名，所以工作台的 @ 菜单也能按模型名协作。
+  // Use useState + subscribe (like ChatInput), NOT useSyncExternalStore with a
+  // getSnapshot that returns a freshly-parsed array on every call (infinite loop).
+  const [favoritePinned, setFavoritePinned] = useState<ComposerModelPrefEntry[]>(
+    () => readComposerModelPrefs(modelPrefsScope).pinned,
+  );
+  useEffect(() => {
+    setFavoritePinned(readComposerModelPrefs(modelPrefsScope).pinned);
+    return subscribeComposerModelPrefs(() => {
+      setFavoritePinned(readComposerModelPrefs(modelPrefsScope).pinned);
+    });
+  }, [modelPrefsScope]);
+  const providerModelNames = useProviderModelNames(modelProviders);
+  const favoriteModels = useMemo<FavoriteModelEntry[]>(() => {
+    const modelPool = isCattyWorkbench
+      ? modelProviders.filter((p) => !!p.defaultModel).map((p) => ({
+        modelId: String(p.defaultModel),
+        label: String(p.defaultModel),
+        vendor: p.name,
+        backend: { kind: 'provider' as const, providerId: p.id },
+      }))
+      : modelPresets.map((preset) => ({
+        modelId: preset.id,
+        label: preset.name || preset.id,
+        vendor: currentAgentId,
+        backend: { kind: 'agent' as const, agentId: currentAgentId },
+      }));
+    return resolveFavoriteModels({
+      pinned: favoritePinned,
+      modelPool,
+      catalogNames: providerModelNames,
+      providerNames: new Map(modelProviders.map((p) => [p.id, p.name])),
+    });
+  }, [favoritePinned, isCattyWorkbench, modelProviders, modelPresets, currentAgentId, providerModelNames]);
+  const mentionModels = useMemo<MentionModelLike[]>(
+    () => favoriteModels.map((m) => ({ token: m.token })),
+    [favoriteModels],
+  );
+  // Only paint the transparent-textarea mirror when a resolved @agent/@file/@model
   // exists; during IME composition the textarea keeps its real text so Chinese
   // input stays visible. With no mention the composer behaves as before.
   const mentionHighlightActive = useMemo(
-    () => !isComposingMention && splitMentionSegments(draft, agentOptions, fileMentions).some((s) => s.mention),
-    [draft, agentOptions, fileMentions, isComposingMention],
+    () => !isComposingMention && splitMentionSegments(
+      draft, agentOptions, fileMentions, { models: mentionModels },
+    ).some((s) => s.mention),
+    [draft, agentOptions, fileMentions, mentionModels, isComposingMention],
   );
   // Drafts restored after a hot reload (or pasted from an older message) can
   // still hold "@discovered_codex". Normalize them without requiring retyping.
@@ -2964,6 +3227,10 @@ const WorkbenchWelcome: React.FC<{
   // short label "@codex" (never "@discovered_codex"); picking a file inserts
   // "@<basename>" in the text, resolved back to a context path on send.
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  // 2026-12-25：工作台 @ 菜单改为与 IDE 侧栏 / 监督控制台相同的分组折叠菜单
+  // （收藏模型 / Agent / 文件 默认全部折叠），键盘规则走同一个 reducer。
+  const mentionMenuRef = useRef<MentionGroupedMenuHandle | null>(null);
+  const [mentionMenuPos, setMentionMenuPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   // Workspace files available to the @ menu (root-level listing, cached per
   // open). Loaded lazily so an ordinary session never pays an IPC round-trip.
   const [workspaceFilesForMention, setWorkspaceFilesForMention] = useState<FileMentionLike[]>([]);
@@ -2989,25 +3256,72 @@ const WorkbenchWelcome: React.FC<{
     return () => { cancelled = true; };
   }, [mentionOpen, workspaceFolder?.rootPath, workspaceFolder?.sessionId, workspaceFolder?.isRemote]);
 
-  // Keyboard navigation: ↑/↓ move the highlighted option, Enter picks it.
-  const [mentionIndex, setMentionIndex] = useState(0);
-  type MentionChoice =
-    | { kind: 'agent'; id: string; name: string; builtin: boolean; icon?: string; command?: string }
-    | { kind: 'file'; token: string; path: string };
-  const mentionMatches = useMemo<MentionChoice[]>(() => {
-    if (!mention) return [];
-    const q = mention.query.trim().toLowerCase();
-    const agents: MentionChoice[] = (q
-      ? agentOptions.filter((option) => getAgentMentionLabel(option).toLowerCase().includes(q)
-        || option.id.toLowerCase().includes(q)
-        || option.name.toLowerCase().includes(q))
-      : agentOptions).slice(0, 8).map((option) => ({ kind: 'agent' as const, ...option }));
-    const files: MentionChoice[] = workspaceFilesForMention
-      .filter((file) => !q || file.token.toLowerCase().includes(q))
+  // 2026-12-25：菜单条目按"种类 + 标识"插入，替代原先的扁平 mentionMatches 列表。
+  const insertMentionByKind = (kind: 'model' | 'agent' | 'file', key: string) => {
+    if (!mention) return;
+    let label = key;
+    let path: string | undefined;
+    if (kind === 'model') {
+      const model = favoriteModels.find((m) => m.token === key);
+      if (model) label = model.token;
+    } else if (kind === 'file') {
+      const file = workspaceFilesForMention.find((f) => f.path === key);
+      if (file) { label = file.token; path = file.path; }
+    } else {
+      const agent = agentOptions.find((option) => option.id === key);
+      if (agent) label = getAgentMentionLabel(agent);
+    }
+    const next = `${draft.slice(0, mention.start)}@${label} ${draft.slice(mention.start + 1 + mention.query.length)}`;
+    setDraft(next);
+    if (kind === 'file' && path) {
+      setFileMentions((prev) => prev.some((f) => f.path === path)
+        ? prev
+        : [...prev, { token: label, path }]);
+    }
+    setMention(null);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      const caret = mention.start + label.length + 2;
+      inputRef.current?.setSelectionRange(caret, caret);
+    });
+  };
+  // 输入的过滤词（"@" 之后的光标前文本）。空词 = 全部折叠；非空 = 直接展开匹配组，
+  // 否则用户输入 "@cl" 时菜单永远停在组标题上（2026-12-25 用户反馈）。
+  const mentionQuery = mention?.query ?? '';
+  const mentionGroups = useMemo<MentionGroupSpec[]>(() => {
+    const q = mentionQuery.trim().toLowerCase();
+    const pick = (text: string) => !q || text.toLowerCase().includes(q);
+    const models = favoriteModels
+      .filter((m) => pick(m.token) || pick(m.modelId))
       .slice(0, 8)
-      .map((file) => ({ kind: 'file' as const, token: file.token, path: file.path }));
-    return [...agents, ...files];
-  }, [mention, agentOptions, workspaceFilesForMention]);
+      .map((m) => ({
+        id: m.modelId,
+        label: m.label,
+        onPick: () => insertMentionByKind('model', m.token),
+      }));
+    const agents = agentOptions
+      .filter((option) => pick(getAgentMentionLabel(option)) || pick(option.id) || pick(option.name))
+      .slice(0, 8)
+      .map((option) => ({
+        id: option.id,
+        label: getAgentMentionLabel(option),
+        onPick: () => insertMentionByKind('agent', option.id),
+      }));
+    const files = workspaceFilesForMention
+      .filter((file) => pick(file.token))
+      .slice(0, 8)
+      .map((file) => ({
+        id: file.path,
+        label: `@${file.token}`,
+        onPick: () => insertMentionByKind('file', file.path),
+      }));
+    return [
+      { id: 'model' as const, label: t('ai.chat.mentionGroupModels'), icon: '⭐', items: models },
+      { id: 'agent' as const, label: t('ai.chat.mentionGroupAgents'), icon: '🤖', items: agents },
+      { id: 'file' as const, label: t('ai.chat.mentionGroupFiles'), icon: '📄', items: files },
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mentionQuery, favoriteModels, agentOptions, workspaceFilesForMention, t]);
   const syncMention = (value: string, caret: number) => {
     const upto = value.slice(0, caret);
     // Only the @ token that is *immediately before* the caret counts. Using
@@ -3028,35 +3342,109 @@ const WorkbenchWelcome: React.FC<{
     const isMentionBoundary = (ch: string | undefined): boolean => (
       ch === undefined || /[\s\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]/.test(ch)
     );
-    if (at < 0 || !isMentionBoundary(upto[at - 1])) { setMention(null); setMentionIndex(0); return; }
+    if (at < 0 || !isMentionBoundary(upto[at - 1])) { setMention(null); return; }
     const query = upto.slice(at + 1);
-    if (/\s/.test(query) || query.length > 24) { setMention(null); setMentionIndex(0); return; }
+    if (/\s/.test(query) || query.length > 24) { setMention(null); return; }
     setMention({ start: at, query });
-    setMentionIndex(0);
   };
-  const insertMention = (choice: MentionChoice) => {
+  // 2026-12-25：@ 菜单用 portal 固定在输入框上方，不再把输入区往下挤。
+  const mentionMenuAnchorRef = useRef<HTMLDivElement | null>(null);
+  const syncMentionMenuPos = useCallback(() => {
+    const anchor = mentionMenuAnchorRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    setMentionMenuPos({ left: rect.left, bottom: window.innerHeight - rect.top + 8, width: rect.width });
+  }, []);
+  useEffect(() => {
     if (!mention) return;
-    const label = choice.kind === 'agent' ? getAgentMentionLabel(choice) : choice.token;
-    const next = `${draft.slice(0, mention.start)}@${label} ${draft.slice(mention.start + 1 + mention.query.length)}`;
-    setDraft(next);
-    if (choice.kind === 'file') {
-      setFileMentions((prev) => prev.some((f) => f.path === choice.path)
-        ? prev
-        : [...prev, { token: choice.token, path: choice.path }]);
-    }
-    setMention(null);
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      const caret = mention.start + label.length + 2;
-      inputRef.current?.setSelectionRange(caret, caret);
-    });
-  };
+    syncMentionMenuPos();
+    const onResize = () => syncMentionMenuPos();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [mention, syncMentionMenuPos]);
+  // 菜单的键盘规则与 IDE 侧栏 / 监督控制台共用：↑↓ 在组间移动，Enter/Space 展开，
+  // 展开后再 ↑↓ 选条目、Enter/Space 选中，← 收起，Esc 关闭。菜单未消费的按键
+  // （如展开状态下的 ←→）继续交给输入框原有逻辑。
+  const MENTION_MENU_KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowLeft', 'Enter', ' ', 'Escape']);
+  const handleMentionMenuKey = useCallback((event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!mention || !mentionMenuRef.current) return false;
+    if (!MENTION_MENU_KEYS.has(event.key)) return false;
+    const consumed = mentionMenuRef.current.handleKey(event.key, event.shiftKey);
+    if (consumed) event.preventDefault();
+    return consumed;
+  }, [mention]);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const [squadOpen, setSquadOpen] = useState(false);
+  // 🤝 Agent 编队面板宽度：支持左右边缘自由拖拽调整并持久化记住（2026-12-30 用户要求）。
+  const [squadMenuBox, setSquadMenuBox] = useState<SquadMenuBox>(() =>
+    parseSquadMenuBox(localStorage.getItem(STORAGE_KEY_AI_SQUAD_MENU_SIZE), window.innerWidth),
+  );
+  const squadDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => squadDragCleanupRef.current?.(), []);
+  const startSquadMenuResize = useCallback((edge: 'left' | 'right', event: React.PointerEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    squadDragCleanupRef.current?.();
+    const start = squadMenuBox;
+    const startX = event.clientX;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'ew-resize';
+    document.body.style.userSelect = 'none';
+    const compute = (cx: number) => resizeSquadMenuBox(start, cx - startX, edge, window.innerWidth);
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      squadDragCleanupRef.current = null;
+    };
+    const onMove = (ev: PointerEvent) => setSquadMenuBox(compute(ev.clientX));
+    const onUp = (ev: PointerEvent) => {
+      const next = compute(ev.clientX);
+      setSquadMenuBox(next);
+      try { localStorage.setItem(STORAGE_KEY_AI_SQUAD_MENU_SIZE, JSON.stringify(next)); } catch { /* best effort */ }
+      cleanup();
+    };
+    squadDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, [squadMenuBox]);
+  const resetSquadMenuSize = useCallback(() => {
+    const next = { width: SQUAD_MENU_DEFAULT_WIDTH, left: 0 };
+    setSquadMenuBox(next);
+    try { localStorage.setItem(STORAGE_KEY_AI_SQUAD_MENU_SIZE, JSON.stringify(next)); } catch { /* best effort */ }
+  }, []);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   /** Full paths of files attached from the working folder. */
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+  // 2026-12-23：@文件 / 右键「添加到对话」一律以内联 @token 显示在对话文本中，
+  // 由 MentionHighlightOverlay 整体加背景色；不再出现单独的附件 chip。
+  const addInlineFileMention = useCallback((fullPath: string, name?: string) => {
+    const rel = relativeWorkspacePath(workspaceFolder?.rootPath ?? '', fullPath) || name || fullPath;
+    const token = rel.split('/').pop() || rel;
+    setDraft((prev) => {
+      const already = resolveFileMentionPaths(prev, fileMentions).includes(fullPath);
+      if (already) return prev;
+      return `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}@${token} `;
+    });
+    setFileMentions((prev) => (prev.some((f) => f.path === fullPath)
+      ? prev
+      : [...prev, { token, path: fullPath }]));
+  }, [workspaceFolder?.rootPath, fileMentions]);
+  useEffect(() => {
+    const onAdd = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string; name?: string; target?: string }>).detail;
+      if (detail?.target !== 'welcome' || !detail.path) return;
+      addInlineFileMention(detail.path, detail.name);
+    };
+    window.addEventListener('netcatty:add-workspace-file-to-chat', onAdd);
+    return () => window.removeEventListener('netcatty:add-workspace-file-to-chat', onAdd);
+  }, [addInlineFileMention]);
   const [squadConfig, setSquadConfig] = useState<HostCollabConfig>(() => readHostCollabConfig());
   const [squadWrapRef, setSquadWrapRef] = useState<HTMLDivElement | null>(null);
   const [filePickerWrapRef, setFilePickerWrapRef] = useState<HTMLDivElement | null>(null);
@@ -3117,18 +3505,45 @@ const WorkbenchWelcome: React.FC<{
   const submit = () => {
     const text = draft.trim();
     if (!text || !isConnected) return;
+    if (contextSubmitBusyRef.current) return;
     const root = workspaceFolder?.rootPath ?? '';
-    // Files can arrive two ways: the "＋" picker (selectedFiles) and inline
-    // @file tokens in the draft. Merge both into a deduped context list.
-    const pickerPaths = selectedFiles.map((full) => relativeWorkspacePath(root, full));
-    const mentionedPaths = resolveFileMentionPaths(draft, fileMentions)
-      .map((full) => relativeWorkspacePath(root, full));
-    const contextPaths = [...new Set([...pickerPaths, ...mentionedPaths])];
-    onSend(buildWorkspaceContextText(text, contextPaths, t('aiWorkbench.fileContextHeader')));
-    setDraft('');
-    setSelectedFiles([]);
-    setFileMentions([]);
-    setFilePickerOpen(false);
+    // 2026-12-23：所有 @file 都是对话文本中的内联 @token（＋ 选择器与右键都写入 draft），
+    // 从 draft 解析出完整路径后内嵌正文；不再有单独附件 chip。
+    const contextFullPaths = resolveFileMentionPaths(draft, fileMentions);
+    const finish = (payload: string) => {
+      onSend(payload);
+      setDraft('');
+      setSelectedFiles([]);
+      setFileMentions([]);
+      setFilePickerOpen(false);
+    };
+    if (contextFullPaths.length === 0) {
+      finish(buildWorkspaceContextText(text, [], t('aiWorkbench.fileContextHeader')));
+      return;
+    }
+    // 📎 内嵌文件正文（2026-12-22）：只给路径在外部 CLI / 远端工作文件夹下不生效，
+    // 读得到正文就随消息一起发出去；读不到（二进制 / 无权限 / 断线）仍保留路径行。
+    contextSubmitBusyRef.current = true;
+    void (async () => {
+      try {
+        const contents = await readWorkspaceFileContents(
+          getFolderBridge(),
+          { isRemote: Boolean(workspaceFolder?.isRemote), sessionId: workspaceFolder?.sessionId },
+          contextFullPaths,
+        );
+        const entries = contextFullPaths.map((full) => {
+          const path = relativeWorkspacePath(root, full);
+          const hit = contents.get(full);
+          return hit ? { path, content: hit.text, truncated: hit.truncated } : { path };
+        });
+        finish(buildWorkspaceContextTextWithContents(text, entries, t('aiWorkbench.fileContextHeader')));
+      } catch {
+        const entries = contextFullPaths.map((full) => ({ path: relativeWorkspacePath(root, full) }));
+        finish(buildWorkspaceContextTextWithContents(text, entries, t('aiWorkbench.fileContextHeader')));
+      } finally {
+        contextSubmitBusyRef.current = false;
+      }
+    })();
   };
 
   const agentNameOf = (id: string) =>
@@ -3250,6 +3665,26 @@ const WorkbenchWelcome: React.FC<{
   // label for a read-only display, so the popover still tells the user what
   // will run without offering a second place to configure it.
   const dynamicModelsVersion = useDynamicAgentModelsVersion();
+  // 2026-12-26（用户）：主导 Agent 旁的模型入口。模型写在全局 per-agent
+  // 映射里（与底栏「Agent + 模型」同一来源），「主持模型应用到全部」据此
+  // 把主持的模型下发给其他执行 Agent。
+  const [hostModelRefresh, setHostModelRefresh] = useState(0);
+  const hostAgentForModel = useMemo(
+    () => (externalAgents ?? []).find((agent) => agent.id === displayConfig.hostAgentId) ?? null,
+    [externalAgents, displayConfig.hostAgentId],
+  );
+  const hostPresetsForModel = useMemo(() => {
+    void dynamicModelsVersion;
+    void hostModelRefresh;
+    if (!hostAgentForModel) return [];
+    return getAgentModelPresets(hostAgentForModel.command, getExternalAgentSdkBackend(hostAgentForModel));
+  }, [hostAgentForModel, dynamicModelsVersion, hostModelRefresh]);
+  const hostModelIdForModel = useMemo(() => {
+    void hostModelRefresh;
+    if (!hostAgentForModel) return '';
+    return readGlobalAgentModels()[hostAgentForModel.id] || '';
+  }, [hostAgentForModel, hostModelRefresh]);
+  const hostEffortForModel = useAgentEffort(hostAgentForModel?.id ?? '');
   const hostModelLabel = useMemo(() => {
     void dynamicModelsVersion;
     const host = (externalAgents ?? []).find((agent) => agent.id === displayConfig.hostAgentId);
@@ -3319,12 +3754,13 @@ const WorkbenchWelcome: React.FC<{
         </div>
 
         <div className="w-full rounded-2xl border border-border bg-background p-3 shadow-sm">
-        <div className="relative">
+        <div ref={mentionMenuAnchorRef} className="relative">
           <MentionHighlightOverlay
             ref={mentionMirrorRef}
             text={draft}
             agents={agentOptions}
             fileMentions={fileMentions}
+            mentionModels={mentionModels}
             className={mentionHighlightActive ? '' : 'invisible'}
           />
           <textarea
@@ -3358,60 +3794,89 @@ const WorkbenchWelcome: React.FC<{
               if (draft[caret - 1] === '@') return; // let onChange handle a freshly typed @
               syncMention(draft, caret);
             }}
+            onDoubleClick={() => {
+              const ta = inputRef.current;
+              if (!ta) return;
+              for (const caret of [ta.selectionStart ?? 0, ta.selectionEnd ?? 0]) {
+                const hit = findMentionAtOffset({
+                  text: draft,
+                  offset: caret,
+                  agents: agentOptions,
+                  files: fileMentions,
+                  extras: { models: mentionModels },
+                });
+                if (hit) {
+                  ta.setSelectionRange(hit.start, hit.tokenEnd);
+                  break;
+                }
+              }
+            }}
             onCompositionStart={() => setIsComposingMention(true)}
             onCompositionEnd={() => setIsComposingMention(false)}
             onBlur={() => { window.setTimeout(() => setMention(null), 150); }}
             onKeyDown={(event) => {
               // IME composition must never trigger mention navigation/deletion.
               if (event.nativeEvent.isComposing || isComposingMention) return;
+              // 2026-12-25：分组折叠菜单优先消费 ↑↓/Enter/Space/←/Esc（Enter 展开/选中，
+              // 不会触发发送）。必须在下方 Enter→submit 之前处理。
+              if (handleMentionMenuKey(event)) return;
               const caret = inputRef.current?.selectionStart ?? draft.length;
-              if (mention && mentionMatches.length > 0
-                && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-                event.preventDefault();
-                const delta = event.key === 'ArrowDown' ? 1 : -1;
-                setMentionIndex((prev) => (
-                  (prev + delta + mentionMatches.length) % mentionMatches.length
-                ));
-                return;
-              }
               if (event.key === 'Escape' && mention) {
                 event.preventDefault();
                 setMention(null);
-                setMentionIndex(0);
                 return;
+              }
+              // 2026-12-23：@短语作为整体，左右方向键直接跳到 @主体前后。
+              if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+                && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+                && inputRef.current && inputRef.current.selectionStart === inputRef.current.selectionEnd) {
+                const next = moveCaretAcrossMention({
+                  text: draft,
+                  caret,
+                  direction: event.key === 'ArrowLeft' ? 'left' : 'right',
+                  agents: agentOptions,
+                  files: fileMentions,
+                  extras: { models: mentionModels },
+                });
+                if (next != null) {
+                  event.preventDefault();
+                  inputRef.current.setSelectionRange(next, next);
+                }
               }
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault();
-                // Mention menu open: Enter picks the highlighted match instead of sending.
-                if (mentionMatches.length > 0) {
-                  insertMention(mentionMatches[mentionIndex % mentionMatches.length]);
-                  return;
-                }
+                // 菜单已展开时 Enter 已由 handleMentionMenuKey 消费并 return；
+                // 走到这里说明菜单不在或没有可选项，正常发送。
                 submit();
                 return;
               }
-              // Delete/Backspace on a resolved @agent or @file token removes
-              // the whole token (including the space inserted after picking
-              // it), never a character or "word" at a time.
+              // Delete/Backspace on a resolved @agent/@file/@model token
+              // removes the whole token (including its trailing space), never a
+              // character or "word" at a time.
               if ((event.key === 'Backspace' || event.key === 'Delete')
                 && !event.ctrlKey && !event.metaKey && !event.altKey) {
-                const fileHit = findFileMentionTokenAtCaret(draft, fileMentions, caret);
-                const agentHit = fileHit ? null : findAgentMentionTokenAtCaret(draft, agentOptions, caret);
-                const range = fileHit ?? agentHit;
-                if (range) {
+                const hit = findMentionAtCaret({
+                  text: draft,
+                  caret,
+                  agents: agentOptions,
+                  files: fileMentions,
+                  extras: { models: mentionModels },
+                });
+                if (hit) {
                   const remove = event.key === 'Backspace'
-                    ? caret > range.start && caret <= range.end
-                    : caret >= range.start && caret < range.end;
+                    ? caret === hit.tokenEnd || caret === hit.end
+                    : caret === hit.start;
                   if (remove) {
                     event.preventDefault();
-                    const next = draft.slice(0, range.start) + draft.slice(range.end);
+                    const next = draft.slice(0, hit.start) + draft.slice(hit.end);
                     setDraft(next);
-                    if (fileHit) setFileMentions((prev) => prev.filter((f) => f.path !== fileHit.path));
+                    if (hit.kind === 'file') {
+                      setFileMentions((prev) => prev.filter((f) => `@${f.token}` !== hit.token));
+                    }
                     setMention(null);
-                    setMentionIndex(0);
                     requestAnimationFrame(() => {
                       inputRef.current?.focus();
-                      inputRef.current?.setSelectionRange(range.start, range.start);
+                      inputRef.current?.setSelectionRange(hit.start, hit.start);
                     });
                   }
                 }
@@ -3423,96 +3888,47 @@ const WorkbenchWelcome: React.FC<{
             style={{ ...MENTION_COMPOSER_METRICS, caretColor: 'hsl(var(--foreground))' }}
           />
         </div>
-          {mention && (
-            <div
-              data-ai-workbench-mention-menu="true"
-              className="mt-1 overflow-hidden rounded-xl border border-border bg-background shadow-lg"
-            >
-              <div className="border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-                🎯 {t('aiWorkbench.mentionMenuTitle')}
-              </div>
-              <div className="max-h-56 overflow-y-auto py-1">
-                {mentionMatches.length === 0 ? (
+          {/* 2026-12-25：@ 分组折叠菜单（收藏模型 / Agent / 文件），与 IDE 侧栏、监督控制台同一组件，
+              portal + fixed 锚定在输入框上方，不再挤压输入区。 */}
+          {mention && mentionMenuPos && createPortal(
+            <>
+              <div className="fixed inset-0 z-[999]" onClick={() => setMention(null)} />
+              <div
+                data-ai-workbench-mention-menu="true"
+                className="fixed z-[1000] w-[300px] overflow-hidden rounded-xl border border-border/60 shadow-lg"
+                // 2026-12-25：自定义的 `bg-popover` 在本页被外面的渐变/毛玻璃层透出，
+                // 标题行看起来是半透明（用户截图反馈“底下文字透出来”），这里显式给
+                // 不透明底色；同时标题单行截断，避免被裁成两行。
+                style={{
+                  left: mentionMenuPos.left,
+                  bottom: mentionMenuPos.bottom,
+                  backgroundColor: 'hsl(var(--popover))',
+                }}
+                // 2026-12-25：点分组标题时不能让输入框失焦 —— 输入框失焦 150ms 后
+                // 会把整个 @ 菜单关掉，看起来像“点一下收藏模型菜单就没了”。
+                onMouseDown={(event) => event.preventDefault()}
+              >
+                <div className="flex items-center gap-1 whitespace-nowrap border-b border-border/50 px-3 py-1.5 text-[11px] text-muted-foreground">
+                  <span className="shrink-0">🎯</span>
+                  <span className="min-w-0 flex-1 overflow-hidden text-ellipsis">{t('aiWorkbench.mentionMenuTitle')}</span>
+                </div>
+                {mentionGroups.every((group) => group.items.length === 0) ? (
                   <div className="px-3 py-2 text-xs text-muted-foreground">{t('aiWorkbench.mentionNoMatch')}</div>
-                ) : mentionMatches.map((option, index) => {
-                  const selected = mentionIndex % Math.max(1, mentionMatches.length) === index;
-                  const isFile = option.kind === 'file';
-                  const key = isFile ? `file:${option.path}` : `agent:${option.id}`;
-                  const label = isFile ? option.token : getAgentMentionLabel(option);
-                  return (
-                    <React.Fragment key={key}>
-                      {index === 0 && (
-                        <div className="px-3 pb-0.5 pt-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/70">
-                          🤖 {t('aiWorkbench.mentionGroupAgents')}
-                        </div>
-                      )}
-                      {index > 0 && !isFile && mentionMatches[index - 1].kind === 'file' && (
-                        <div className="mt-1 border-t border-border/60 px-3 pb-0.5 pt-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/70">
-                          🤖 {t('aiWorkbench.mentionGroupAgents')}
-                        </div>
-                      )}
-                      {isFile && index > 0 && mentionMatches[index - 1].kind === 'agent' && (
-                        <div className="mt-1 border-t border-border/60 px-3 pb-0.5 pt-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground/70">
-                          📄 {t('aiWorkbench.mentionGroupFiles')}
-                        </div>
-                      )}
-                      <button
-                        type="button"
-                        data-ai-workbench-mention-option={isFile ? `file:${option.token}` : option.id}
-                        data-ai-workbench-mention-kind={isFile ? 'file' : 'agent'}
-                        data-ai-workbench-mention-label={label}
-                        data-ai-workbench-mention-index={index}
-                        aria-selected={selected}
-                        onMouseDown={(event) => {
-                          // mousedown (not click) so the textarea keeps focus.
-                          event.preventDefault();
-                          insertMention(option);
-                        }}
-                        className={`flex w-full items-center gap-2 px-3 py-2 text-left text-xs ${
-                          selected ? 'bg-primary/10 text-primary' : 'text-foreground hover:bg-muted'
-                        }`}
-                      >
-                        {option.kind === 'file' ? (
-                          <span className="shrink-0 text-sm">📄</span>
-                        ) : (
-                          <AgentIdIconBadge agentId={option.id} name={option.name} icon={option.icon} command={option.command} className="shrink-0 opacity-90" />
-                        )}
-                        <span className="min-w-0 flex-1 truncate font-medium">@{label}</span>
-                      </button>
-                    </React.Fragment>
-                  );
-                })}
+                ) : (
+                  <MentionGroupedMenu
+                    ref={mentionMenuRef}
+                    key={mentionQuery}
+                    // 2026-12-25 用户要求：收藏模型 / Agent 列表一律默认折叠，
+                    // 打字过滤时也不再自动展开（与 IDE 侧栏、监督控制台一致）。
+                    defaultExpanded={null}
+                    groups={mentionGroups}
+                    style={{ position: 'relative', left: 0, bottom: 0, width: '100%', border: 0, boxShadow: 'none', borderRadius: 0 }}
+                    onClose={() => setMention(null)}
+                  />
+                )}
               </div>
-            </div>
-          )}
-          {selectedFiles.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5" data-ai-workbench-file-chips="true">
-              {selectedFiles.map((full) => {
-                const rel = relativeWorkspacePath(workspaceFolder?.rootPath ?? '', full);
-                const name = rel.split('/').pop() || rel;
-                return (
-                  <span
-                    key={full}
-                    data-ai-workbench-file-chip="true"
-                    data-file-path={full}
-                    className="flex max-w-[220px] items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] text-primary"
-                    title={rel}
-                  >
-                    <span className="shrink-0">📄</span>
-                    <span className="min-w-0 truncate">{rel}</span>
-                    <button
-                      type="button"
-                      data-ai-workbench-file-chip-remove="true"
-                      onClick={() => setSelectedFiles((prev) => prev.filter((item) => item !== full))}
-                      className="shrink-0 rounded px-0.5 hover:bg-primary/20"
-                      title={t('aiWorkbench.fileChipRemove', { name })}
-                    >
-                      ✕
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
+            </>,
+            document.body,
           )}
           <div className="mt-2 flex items-center gap-2">
             <div className="relative" ref={setFilePickerWrapRef} data-ai-workbench-file-picker-wrap="true">
@@ -3538,7 +3954,26 @@ const WorkbenchWelcome: React.FC<{
                   sessionId={workspaceFolder?.sessionId}
                   isRemote={Boolean(workspaceFolder?.isRemote)}
                   selectedFiles={selectedFiles}
-                  onSelectionChange={setSelectedFiles}
+                  onSelectionChange={(next) => {
+                    const before = new Set(selectedFiles);
+                    const after = new Set(next);
+                    const removed = [...before].filter((full) => !after.has(full));
+                    if (removed.length) {
+                      const removedSet = new Set(removed);
+                      setDraft((prev) => resolveFileMentionPaths(prev, fileMentions)
+                        .filter((full) => removedSet.has(full))
+                        .reduce((text, full) => {
+                          const hit = findFileMentionTokenAtCaretInclusive(text, fileMentions, text.length);
+                          if (!hit || hit.path !== full) return text;
+                          return text.slice(0, hit.start) + text.slice(hit.end);
+                        }, prev));
+                      setFileMentions((prev) => prev.filter((f) => !removedSet.has(f.path)));
+                    }
+                    for (const full of next) {
+                      if (!before.has(full)) addInlineFileMention(full);
+                    }
+                    setSelectedFiles(next);
+                  }}
                   onOpenFolderPanel={onOpenFolderPanel}
                   onClose={() => setFilePickerOpen(false)}
                 />
@@ -3703,8 +4138,27 @@ const WorkbenchWelcome: React.FC<{
             {squadOpen && (
               <div
                 data-ai-workbench-squad-menu="true"
-                className="absolute bottom-full left-0 z-30 mb-2 w-72 overflow-hidden rounded-xl border border-border bg-background shadow-lg"
+                style={{ width: squadMenuBox.width, left: squadMenuBox.left }}
+                className="absolute bottom-full z-30 mb-2 max-h-[80vh] overflow-y-auto rounded-xl border border-border bg-background shadow-lg"
               >
+                <div
+                  data-squad-resize-edge="left"
+                  role="separator"
+                  aria-label="拖拽调整编队面板宽度"
+                  title="拖动左右边缘调整宽度（双击恢复默认）"
+                  onPointerDown={(event) => startSquadMenuResize('left', event)}
+                  onDoubleClick={resetSquadMenuSize}
+                  className="absolute bottom-0 left-0 top-0 z-20 w-2 cursor-ew-resize touch-none hover:bg-primary/20"
+                />
+                <div
+                  data-squad-resize-edge="right"
+                  role="separator"
+                  aria-label="拖拽调整编队面板宽度"
+                  title="拖动左右边缘调整宽度（双击恢复默认）"
+                  onPointerDown={(event) => startSquadMenuResize('right', event)}
+                  onDoubleClick={resetSquadMenuSize}
+                  className="absolute bottom-0 right-0 top-0 z-20 w-2 cursor-ew-resize touch-none hover:bg-primary/20"
+                />
                 <div className="border-b border-border px-3 py-2 text-[11px] text-muted-foreground">
                   🤝 {t('aiWorkbench.squadTitle')}
                 </div>
@@ -3827,19 +4281,37 @@ const WorkbenchWelcome: React.FC<{
                       </div>
                     </div>
                   )}
-                  {hostModelLabel && (
+                  {hostAgentForModel && (
                     <div className="flex items-center gap-2 py-1" data-ai-workbench-squad-host-model="true">
                       <span className="shrink-0 text-muted-foreground">{t('aiWorkbench.squadHostModel')}</span>
-                      {/* 2026-12-09（用户）：主持模型不再单独设置——它跟随该
-                          Agent 在「Agent + 模型」行 / 底栏里的那一份配置。
-                          这里只读展示生效值，避免同一个设置配两遍。 */}
-                      <span
-                        className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground"
-                        title={hostModelLabel}
-                        data-ai-workbench-squad-host-model-readonly="true"
-                      >
-                        {hostModelLabel}
-                      </span>
+                      {/* 2026-12-26（用户）：主导 Agent 旁边直接给模型选择入口，
+                          选中的模型写入全局 per-agent 映射（与底栏同一来源），
+                          「主持模型应用到全部」据此下发给其他 Agent。 */}
+                      <AgentModelPicker
+                        presets={hostPresetsForModel}
+                        current={hostModelIdForModel}
+                        onChange={(value) => {
+                          writeGlobalAgentModel(hostAgentForModel.id, value);
+                          setHostModelRefresh((n) => n + 1);
+                        }}
+                        defaultLabel={t('collab.console.hostModelDefault')}
+                        emptyText={t('agentModels.noMatch')}
+                        ariaLabel={t('aiWorkbench.squadHostModel')}
+                        dataAttrName="data-squad-host-model-select"
+                        dataId={hostAgentForModel.id}
+                        className="min-w-0 flex-1 cursor-pointer rounded-md border border-border bg-transparent px-1.5 py-0.5 text-xs outline-none"
+                      />
+                      <AgentEffortPicker
+                        agentId={hostAgentForModel.id}
+                        modelId={hostModelIdForModel}
+                        presets={hostPresetsForModel}
+                        current={hostEffortForModel}
+                        onChange={() => setHostModelRefresh((n) => n + 1)}
+                        defaultLabel={t('agentModels.effortDefault')}
+                        ariaLabel={t('agentModels.effortLabel')}
+                        title={t('agentModels.effortLabel')}
+                        className="w-[92px] shrink-0 cursor-pointer rounded-md border border-border bg-transparent px-1 py-0.5 text-[11px] outline-none"
+                      />
                     </div>
                   )}
                   {/* 各执行 Agent 的模型设置：写同一份 executorModels 覆盖，
@@ -3939,6 +4411,8 @@ const WorkbenchChat: React.FC<{
   chatScopeTargetId?: string;
   /** Explicitly granted auxiliary sessions (e.g. a hidden local shell). */
   extraTerminalSessions?: AITerminalSessionInfo[];
+  /** Connected working folder for the @file mention picker in the chat composer. */
+  workspaceFolder?: { rootPath: string; isRemote: boolean; sessionId?: string };
 }> = ({
   session,
   host,
@@ -3950,6 +4424,7 @@ const WorkbenchChat: React.FC<{
   onAssistantModeChangeOverride,
   chatScopeTargetId,
   extraTerminalSessions = EMPTY_AI_TERMINAL_SESSIONS,
+  workspaceFolder,
 }) => {
   const aiConfig = useContext(AIConfigContext);
   const { sessions: aiSessions, activeSessionIdMap, draftsByScope, panelViewByScope } = useAISessionsStore();
@@ -4068,7 +4543,9 @@ const WorkbenchChat: React.FC<{
       ]}
       scopeLabel={session.hostLabel ?? ''}
       terminalSessions={terminalSessions}
+      hosts={hosts}
       resolveExecutorContext={resolveExecutorContext}
+      workspaceFolder={workspaceFolder}
       isVisible={isVisible}
       externalSendRequest={externalSendRequest}
       // While a workbench-confirmed send is being handed off, pin the side
@@ -4136,10 +4613,14 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     window.addEventListener('netcatty:assistant-mode', onMode);
     return () => window.removeEventListener('netcatty:assistant-mode', onMode);
   }, []);
-  const setMode = useCallback((next: AiAssistantMode) => {
-    setModeRaw(next);
-    writeWorkbenchMode(next);
-  }, []);
+const setMode = useCallback((next: AiAssistantMode) => {
+  setModeRaw(next);
+  writeWorkbenchMode(next);
+  // Broadcast so the side panel (and any other workbench tab) mirrors the
+  // mode change — otherwise the supervisor console never mounts on this tab
+  // and an @模型 send silently disappears into an empty assistant bubble.
+  window.dispatchEvent(new CustomEvent('netcatty:assistant-mode', { detail: { mode: next } }));
+}, []);
   // Workbench is the only surface that opens on the welcome (draft) view, so it
   // owns the "where is the user right now" decision: welcome composer vs the
   // chat view. Deriving it from the shared panel view (instead of a one-way
@@ -4271,6 +4752,15 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     };
   }, [connection, boundSession, connectedLabel]);
 
+  // 工作区文件右键「添加到对话」（2026-12-22）：欢迎页加到附件 chips，
+  // 会话中由侧栏插入 @token 并登记正文内嵌；统一走事件避免跨组件透传状态。
+  const handleAddFileToChat = useCallback((fullPath: string, name: string) => {
+    const rel = relativeWorkspacePath(workspaceFolder?.rootPath ?? '', fullPath) || name;
+    window.dispatchEvent(new CustomEvent('netcatty:add-workspace-file-to-chat', {
+      detail: { path: fullPath, name: rel, target: chatActive ? 'chat' : 'welcome' },
+    }));
+  }, [chatActive, workspaceFolder?.rootPath]);
+
   const activeAiSessionId = activeSessionIdMap[scopeKey] ?? null;  const activeAiSession = activeAiSessionId
     ? aiSessions.find((candidate) => candidate.id === activeAiSessionId)
     : undefined;
@@ -4392,6 +4882,45 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     ? cattyAgentModelId || undefined
     : (aiConfig?.agentModelMap?.[workbenchAgentId] || aiConfig?.activeModelId || undefined);
 
+  // 2026-12-25: shared favorite-model list for the workbench send path, so an
+  // @model instruction is detected identically in the welcome composer and the
+  // IDE side panel (same pinned prefs + provider catalog display names).
+  const [workbenchFavoritePinned, setWorkbenchFavoritePinned] = useState<ComposerModelPrefEntry[]>(
+    () => readComposerModelPrefs(workbenchAgentId).pinned,
+  );
+  useEffect(() => {
+    setWorkbenchFavoritePinned(readComposerModelPrefs(workbenchAgentId).pinned);
+    return subscribeComposerModelPrefs(() => {
+      setWorkbenchFavoritePinned(readComposerModelPrefs(workbenchAgentId).pinned);
+    });
+  }, [workbenchAgentId]);
+  const workbenchProviderNames = useProviderModelNames(aiConfig?.providers ?? []);
+  const favoriteModels = useMemo<FavoriteModelEntry[]>(() => {
+    const providers = aiConfig?.providers ?? [];
+    const modelPool = isCattyWorkbench
+      ? providers.filter((p) => !!p.defaultModel).map((p) => ({
+        modelId: String(p.defaultModel),
+        label: String(p.defaultModel),
+        vendor: p.name,
+        backend: { kind: 'provider' as const, providerId: p.id },
+      }))
+      : externalModelPresets.map((preset) => ({
+        modelId: preset.id,
+        label: preset.name || preset.id,
+        vendor: workbenchAgentId,
+        backend: { kind: 'agent' as const, agentId: workbenchAgentId },
+      }));
+    return resolveFavoriteModels({
+      pinned: workbenchFavoritePinned,
+      modelPool,
+      catalogNames: workbenchProviderNames,
+      providerNames: new Map(providers.map((p) => [p.id, p.name])),
+    });
+  }, [
+    workbenchFavoritePinned, isCattyWorkbench, aiConfig?.providers,
+    externalModelPresets, workbenchAgentId, workbenchProviderNames,
+  ]);
+
   const modelLabel = useMemo(() => {
     if (!isCattyWorkbench) {
       return selectedModelId || workbenchExternalAgent?.name || 'Auto';
@@ -4451,10 +4980,15 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
   }, [onCreateLocalTerminal]);
 
   const handleDisconnect = useCallback(() => {
-    if (connection) onCloseSession?.(connection.sessionId);
+    // 复用用户可见窗口时只解除工作台绑定，绝不关闭用户当前的终端标签（2026-12-29）。
+    if (connection) {
+      const boundSession = sessions.find((s) => s.id === connection.sessionId);
+      const isWorkbenchOwnedHidden = connection.kind === 'local' || boundSession?.hiddenFromTabs === true;
+      if (isWorkbenchOwnedHidden || !boundSession) onCloseSession?.(connection.sessionId);
+    }
     revokeLocalShell();
     setAiWorkbenchConnection(null);
-  }, [connection, onCloseSession]);
+  }, [connection, onCloseSession, sessions]);
 
   // 🗂️ 连接服务器后，从远程目录选择器挑一个文件夹作为 AI 工作目录。
   // 只更新当前 server 连接的 workDir（保留 sessionId / chatScopeId）；右侧
@@ -4493,7 +5027,9 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
   const requestSquadProposal = useCallback((state: ModeConfirmState) => {
     const seq = ++proposalSeqRef.current;
     const ids = squadAgentOptions.map((option) => option.id);
-    const fallback = localSquadProposal(state.text, ids, state.mode);
+    // 只把用户任务文本（不含 📎 内嵌正文）交给编队提案，避免 32k 正文拖慢 / 撑爆提案调用。
+    const proposalTask = splitWorkspaceContextText(state.text).task || state.text;
+    const fallback = localSquadProposal(proposalTask, ids, state.mode);
     const finish = (proposal: SquadProposal) => {
       if (proposalSeqRef.current !== seq) return;
       setModeConfirm((prev) => (prev ? { ...prev, proposal, proposalLoading: false } : prev));
@@ -4513,7 +5049,7 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
           host,
           modelId,
           SQUAD_PROPOSAL_SYSTEM,
-          buildSquadProposalPrompt({ task: state.text, agents: squadAgentOptions, mode: state.mode }),
+          buildSquadProposalPrompt({ task: proposalTask, agents: squadAgentOptions, mode: state.mode }),
           undefined,
           undefined,
           { terminalSessions: proposalTerminalSessions, permissionMode: aiConfig?.globalPermissionMode as AIPermissionMode },
@@ -4532,7 +5068,11 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     agentId?: string,
     collabConfigOverride?: HostCollabConfig,
   ) => {
-    if (target === 'collab') {
+    // @agent 指定内置 Catty：协作模式只驱动外部 CLI（Catty 不是外部执行方），
+    // 不能把 Catty 塞进协作编队；用户显式 @Catty 时按单代理直发 Catty 执行，
+    // 绝不静默忽略 @ 指定（2026-12-22 用户报多模式下 @agent 不生效）。
+    const effectiveTarget: AiAssistantMode = target === 'collab' && agentId === 'catty' ? 'auto' : target;
+    if (effectiveTarget === 'collab') {
       // 协作模式：欢迎页发送不进普通聊天，改为激活聊天视图并把任务
       // 转交给协作控制台的输入框（window 事件桥，轻量无状态）。
       // The console only mounts once the panel is in collab mode, and its
@@ -4540,13 +5080,29 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
       // then dispatch on the next frame. Dispatching before the switch used to
       // drop the task silently: the console was not mounted yet, the bridge
       // event reached nobody, and the user had to type the task again.
+      //
+      // @外部 agent（2026-12-22）：指定该 agent 做主持，并保证它在执行者池里；
+      // 否则协作编队会按旧配置把任务派给别的 agent，等于 @ 没写。
+      let configForRun = collabConfigOverride;
+      if (agentId) {
+        const base = configForRun ?? readHostCollabConfig();
+        configForRun = {
+          ...base,
+          hostAgentId: agentId,
+          executorAgentIds: base.executorAgentIds.includes(agentId)
+            ? base.executorAgentIds
+            : [...base.executorAgentIds, agentId],
+          autoSquad: false,
+        };
+        writeHostCollabConfig(configForRun);
+      }
       setMode('collab');
       setSendRequest(null);
       setSendingFromWelcome(false);
       const dispatchCollabTask = () => {
         try {
           window.dispatchEvent(new CustomEvent('netcatty:collab-task', {
-            detail: { text, ...(collabConfigOverride ? { config: collabConfigOverride, autoRun: true } : {}) },
+            detail: { text, ...(configForRun ? { config: configForRun, autoRun: true } : {}) },
           }));
         } catch {
           /* ignore */
@@ -4556,10 +5112,10 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
       else window.setTimeout(dispatchCollabTask, 0);
       return;
     }
-    if (target !== mode) setMode(target);
-    setSendRequest({ text, nonce: Date.now(), agentId, mode: target });
+    if (effectiveTarget !== mode) setMode(effectiveTarget);
+    setSendRequest({ text, nonce: Date.now(), agentId, mode: effectiveTarget });
     setSendingFromWelcome(true);
-  }, [mode, setMode]);
+  }, [mode, setMode, favoriteModels]);
 
   // A handoff mode (自主 / 协作) must not be re-routed to smart by the side
   // panel's smart-route confirm. The workbench already showed its own
@@ -4570,12 +5126,42 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
   const modeResolvingRef = useRef(false);
 
   const handleSend = useCallback(async (text: string) => {
+    // 2026-12-25：包含 @收藏模型 的任务交给监督控制台执行分段协作 —— 它与
+    // IDE 侧栏共用同一套 `parseSupervisorModelSegments` + 串行队列，避免
+    // 工作台/IDE 两个入口对同一个 @模型给出不同结果。
+    // 只解析用户任务部分，📎 内嵌正文里的 "@" 不参与。
+    const { task: rawBody, context: rawContext } = splitWorkspaceContextText(text);
+    if (favoriteModels.some((m) => rawBody.includes(`@${m.token}`))) {
+      // 切到监督模式（setMode 会广播 netcatty:assistant-mode，让侧面板同步
+      // 挂载 SupervisorSidePanel），再把原文交给面板的 composer，由面板自己
+      // setDraft + handleComposerSend 启动分段协作。不要走 dispatchSend：
+      // 那条通道会把文本直接塞进面板 composer DOM，而 SupervisorSidePanel
+      // 读的是 React state draft，DOM 填入不会被看见，回复气泡就只会是
+      // 一个空占位（“回复完之后内容消失”）。
+      setMode('supervisor');
+      setSendingFromWelcome(true);
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new CustomEvent('netcatty:supervisor-start-text', {
+          detail: { text },
+        }));
+      });
+      return;
+    }
+    // @agent 设计执行方（2026-12-22 用户）：所有模式统一解析并从任务文本剥除。
+    // 之前只在 监管/智能 分支解析，手动 自主/协作 分支把 @Catty 原样塞进任务、
+    // agentId 也不传，导致「@agent 不生效」。
+    // 只解析用户写的任务部分：📎 上下文块（可能内嵌文件正文）不参与 @agent 解析，
+    // 否则正文里的 "@xxx" 会被误判成 mention 并从正文里剥掉。
+    const { task: bodyText, context: contextSuffix } = splitWorkspaceContextText(text);
+    const mention = parseAgentMention(bodyText, agentOptions);
+    const mentionAgentId = mention?.agentId;
+    const routingText = mention ? mention.cleanedText : bodyText;
+    const taskText = contextSuffix ? `${routingText}${contextSuffix}` : routingText;
+    if (!routingText) return;
     // 监管 (auto) mode: simple single-turn tasks go straight out — no exec-plan
-    // confirm card. Smart / 自主 / 协作 still show the confirm card. An
-    // @mention still designates the executor (mention stripped from the text).
+    // confirm card. An @mention still designates the executor.
     if (mode === 'auto') {
-      const mention = parseAgentMention(text, agentOptions);
-      dispatchSend(mention ? mention.cleanedText : text, 'auto', mention?.agentId);
+      dispatchSend(taskText, 'auto', mentionAgentId);
       return;
     }
     // 智能模式 (2026-12-09 用户要求)：单任务不再强制弹「执行方案确认卡」。
@@ -4587,42 +5173,39 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     // 不再用长度 / 分句数 / 关键词规则拍板。判定期间锁发送，失败兜底 auto。
     if (mode === 'smart') {
       if (modeResolvingRef.current) return;
-      // @agent mention overrides the router's agent choice: "@codex 修复 …"
-      // designates codex as the executor (mention stripped from the task).
-      const mention = parseAgentMention(text, agentOptions);
-      const taskText = mention ? mention.cleanedText : text;
       let routedMode: SemanticMode;
       modeResolvingRef.current = true;
       setSendingFromWelcome(true);
       try {
-        const host = resolveHostAgentForMode({
+        const modeHostParams = {
           externalAgents: aiConfig?.externalAgents,
           agentModelMap: aiConfig?.agentModelMap,
           hostAgentId: readHostCollabConfig().hostAgentId,
-        });
+        };
         const decision = await requestSemanticMode({
-          task: taskText,
-          host,
+          task: routingText,
+          host: resolveHostAgentForMode(modeHostParams),
+          hosts: resolveSemanticModeHosts(modeHostParams),
           permissionMode: aiConfig?.globalPermissionMode as AIPermissionMode | undefined,
         });
         routedMode = decision.mode;
       } catch {
         // 理论上 requestSemanticMode 内部已吞掉所有异常；这里是最后一道保险。
-        const fallback = classifyTaskMode(taskText).mode;
+        const fallback = classifyTaskMode(routingText).mode;
         routedMode = fallback === 'supervisor' || fallback === 'collab' ? fallback : 'auto';
       } finally {
         modeResolvingRef.current = false;
         setSendingFromWelcome(false);
       }
       if (routedMode === 'auto') {
-        dispatchSend(taskText, 'auto', mention?.agentId);
+        dispatchSend(taskText, 'auto', mentionAgentId);
         return;
       }
       if (routedMode === 'supervisor') {
         // Same executor hand-off as the confirm card: remember the @mention so
         // the supervisor console runs it with that agent.
-        if (mention?.agentId) handleAgentSelect(mention.agentId);
-        dispatchSend(taskText, 'supervisor', mention?.agentId);
+        if (mentionAgentId) handleAgentSelect(mentionAgentId);
+        dispatchSend(taskText, 'supervisor', mentionAgentId);
         return;
       }
       // collab: confirm mode / agents / allocation first.
@@ -4630,12 +5213,18 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
         text: taskText,
         mode: routedMode,
         source: 'smart',
-        ...(mention ? { agentId: mention.agentId } : {}),
+        ...(mentionAgentId ? { agentId: mentionAgentId } : {}),
       };
       setModeConfirm({ ...next, proposal: null, proposalLoading: true });
       requestSquadProposal(next);
     } else {
-      setModeConfirm({ text, mode, source: 'manual' });
+      // 手动模式（自主 / 协作）：同样剥除 @agent 并携带 agentId，确认卡照常弹。
+      setModeConfirm({
+        text: taskText,
+        mode,
+        source: 'manual',
+        ...(mentionAgentId ? { agentId: mentionAgentId } : {}),
+      });
     }
   }, [mode, agentOptions, requestSquadProposal, dispatchSend, handleAgentSelect, aiConfig]);
 
@@ -4647,7 +5236,7 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     setModeConfirm(null);
     if (agentId) handleAgentSelect(agentId);
     let collabOverride: HostCollabConfig | undefined;
-    if (target === 'collab' && modeConfirm?.source === 'smart') {
+    if (target === 'collab' && modeConfirm?.source === 'smart' && agentId !== 'catty') {
       const base = readHostCollabConfig();
       // The collab runner drives external CLIs only; Catty is the built-in chat
       // agent and cannot be a headless executor.
@@ -4682,9 +5271,48 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
   // ---- Left rail state -------------------------------------------------
   const [railSearch, setRailSearch] = useState('');
   const [sessionMeta, setSessionMeta] = useState<Record<string, AiWorkbenchSessionMeta>>(() => readAiWorkbenchSessionMeta());
+  // Persist the displayed conversation's bound workDir so its history folder
+  // never drifts when the terminal later cd's elsewhere. Match by AI session id
+  // (activeAiSession), NOT scope.targetId — reconnects replace PTY ids and break
+  // targetId==chatScopeId equality on older conversations. Debounced so rapid
+  // session switching never writes the previous connection's dir onto a new chat.
+  const activeConnWorkDir = connection
+    ? (connection.kind === 'server' ? (connection.workDir || '').trim() : (connection.path || '').trim())
+    : '';
+  useEffect(() => {
+    if (!activeAiSession || !activeConnWorkDir || activeConnWorkDir === '~') return;
+    const targetId = activeAiSession.id;
+    const dirToSave = activeConnWorkDir;
+    const timer = setTimeout(() => {
+      setSessionMeta((prev) => {
+        if (prev[targetId]?.manualWorkDir || prev[targetId]?.workDir === dirToSave) return prev;
+        const next = { ...prev, [targetId]: { ...prev[targetId], workDir: dirToSave } };
+        writeAiWorkbenchSessionMeta(next);
+        return next;
+      });
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [activeAiSession?.id, activeConnWorkDir]);
   const [marketplaceOpen, setMarketplaceOpen] = useState(false);
   // 🌐 内置网页浏览浮层（当前 URL；null = 关闭）。入口在右侧「工作文件夹」面板。
   const [webViewer, setWebViewer] = useState<string | null>(null);
+  const [webViewerNavSeq, setWebViewerNavSeq] = useState(0);
+
+  // 2026-12-29 用户要求：对话框里的 http(s) 链接直接在工作台右侧侧边栏打开。
+  // 链接点击在捕获阶段调用 preventDefault 标记已处理；非工作台区域不拦截，由路由回退外开。
+  useEffect(() => {
+    const onOpenInSidebar = (event: Event) => {
+      const detail = (event as CustomEvent<{ url?: string; insideWorkbench?: boolean }>).detail;
+      const url = detail?.url ?? '';
+      if (!url || !/^https?:\/\//i.test(url) || !detail?.insideWorkbench) return;
+      event.preventDefault();
+      setAiWorkbenchPanelCollapsed(false);
+      setWebViewer(url);
+      setWebViewerNavSeq((seq) => seq + 1);
+    };
+    window.addEventListener(OPEN_WEB_IN_SIDEBAR_EVENT, onOpenInSidebar);
+    return () => window.removeEventListener(OPEN_WEB_IN_SIDEBAR_EVENT, onOpenInSidebar);
+  }, []);
   // 2026-12-07: preview tabs now live in a global store so the workbench folder
   // panel can render them inline (no fixed overlay covering the composer).
   const previewState = useSyncExternalStore(
@@ -4801,6 +5429,36 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     });
   }, []);
 
+  const handleMoveSessionFolder = useCallback((sessionId: string, workDir: string) => {
+    const dir = workDir.trim();
+    if (!dir) return;
+    setSessionMeta((prev) => {
+      const next = { ...prev, [sessionId]: { ...prev[sessionId], workDir: dir, manualWorkDir: true } };
+      writeAiWorkbenchSessionMeta(next);
+      return next;
+    });
+  }, []);
+
+  const getSessionFolderCandidates = useCallback((sessionId: string): string[] => {
+    const ai = aiSessions.find((s) => s.id === sessionId);
+    const targetId = ai?.scope?.targetId || '';
+    const dossierHostId = readAiWorkbenchConnectionDossiers()[targetId]?.hostId
+      ?? sessions.find((s) => s.id === targetId)?.hostId
+      ?? ai?.scope?.hostIds?.[0];
+    const dirs = new Set<string>();
+    for (const d of Object.values(readAiWorkbenchConnectionDossiers())) {
+      if (d.kind === 'server' && d.workDir && (!dossierHostId || d.hostId === dossierHostId)) dirs.add(d.workDir);
+    }
+    for (const s of sessions) {
+      if (dossierHostId && s.hostId === dossierHostId && s.lastCwd) dirs.add(s.lastCwd);
+    }
+    const cur = getAiWorkbenchState().connection;
+    const curDir = cur?.kind === 'server' && cur.workDir ? cur.workDir : '';
+    const sorted = [...dirs].sort();
+    if (curDir) return [curDir, ...sorted.filter((d) => d !== curDir)];
+    return sorted;
+  }, [aiSessions, sessions]);
+
   // History as a three-level tree: server (group-name) → workspace (project
   // folder name) → session. Sessions whose terminal is gone stay greyed out.
   const historyServers = useMemo<HistoryServerNode[]>(() => buildHistoryTree({
@@ -4811,10 +5469,12 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
     dossiers: readAiWorkbenchConnectionDossiers(),
     chatAnchor: connection?.chatScopeId ?? connection?.sessionId ?? '',
     liveSessionId: connection?.sessionId,
+    activeWorkDir: activeConnWorkDir || undefined,
+    activeAiSessionId: activeAiSessionId ?? undefined,
     localLabel: t('aiWorkbench.historyGroupLocal'),
     lostLabel: t('aiWorkbench.historyGroupLost'),
     query: railSearch,
-  }), [aiSessions, sessions, hosts, sessionMeta, connection?.sessionId, connection?.chatScopeId, railSearch, t]);
+  }), [aiSessions, sessions, hosts, sessionMeta, activeConnWorkDir, activeAiSessionId, connection?.sessionId, connection?.chatScopeId, railSearch, t]);
 
   const handleOpenHistorySession = useCallback((sessionId: string) => {
     if (!aiConfig) return;
@@ -5004,6 +5664,8 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
         onToggleFavorite={(sessionId) => toggleSessionMeta(sessionId, 'favorite')}
         onDeleteSession={handleDeleteHistorySession}
         onRenameSession={handleRenameHistorySession}
+        onMoveSessionFolder={handleMoveSessionFolder}
+        getFolderCandidates={getSessionFolderCandidates}
         onOpenMarketplace={() => setMarketplaceOpen(true)}
       />
 
@@ -5021,6 +5683,7 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
             onAssistantModeChangeOverride={setMode}
             chatScopeTargetId={connection.chatScopeId}
             extraTerminalSessions={localShellTerminalSessions}
+            workspaceFolder={workspaceFolder}
           />
         )}
 
@@ -5060,6 +5723,7 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
             onAgentSelect={handleAgentSelect}
             providers={aiConfig?.providers ?? []}
             activeModelId={aiConfig?.activeModelId}
+            isCattyWorkbench={isCattyWorkbench}
           />
         )}
       </div>
@@ -5077,6 +5741,7 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
         connection={connection}
         onBrowseWeb={() => setWebViewer(DEFAULT_WEBVIEWER_URL)}
         webViewer={webViewer}
+        webViewerNavSeq={webViewerNavSeq}
         onCloseWebViewer={() => setWebViewer(null)}
         previewTabs={previewState.tabs}
         previewActivePath={previewState.activePath}
@@ -5085,6 +5750,7 @@ const WorkbenchInner: React.FC<AiWorkbenchPageProps> = ({
         onCloseAllPreviews={closeAllOfficePreviews}
         onOpenLocalPath={handleOpenLocalPath}
         onOpenRemoteFile={handleOpenRemoteFile}
+        onAddFileToChat={handleAddFileToChat}
       />
 
       {marketplaceOpen && (

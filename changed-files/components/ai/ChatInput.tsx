@@ -41,7 +41,7 @@ import {
   type UserSkillSlashOption,
 } from '../../infrastructure/ai/quickMessages';
 import { SlashCommandPicker } from './SlashCommandPicker';
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useI18n } from '../../application/i18n/I18nProvider';
 import { createPortal } from 'react-dom';
 import type { FormEvent } from 'react';
@@ -58,6 +58,20 @@ import type { VaultNote } from '../../domain/models';
 import { createVaultNoteSearchIndex } from '../../domain/notes';
 import { ProviderIconBadge } from '../settings/tabs/ai/ProviderIconBadge';
 import { VariableSizeVirtualList, type VariableSizeVirtualListHandle } from '../ui/VariableSizeVirtualList';
+import { MentionHighlightOverlay } from './MentionHighlightOverlay';
+import { MentionGroupedMenu, type MentionGroupSpec, type MentionGroupedMenuHandle } from './MentionGroupedMenu';
+import {
+  splitMentionSegments,
+  getAgentMentionLabel,
+  moveCaretAcrossMention,
+  findMentionAtCaret,
+  findMentionAtOffset,
+  type MentionAgentLike,
+  type MentionHostLike,
+  type MentionNoteLike,
+  type MentionModelLike,
+} from '../../application/ai/taskRouter';
+import { getModelMentionLabel, resolveFavoriteModels } from '../../application/ai/modelMention';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { isAppLockOverlayActive } from '../../infrastructure/appLockOverlayDom';
 import type { AgentContextUsage } from '../../application/state/useAgentCompactionUi';
@@ -185,6 +199,27 @@ const ComposerSendUi = React.memo(function ComposerSendUi({
   );
 });
 
+export interface FavoriteModelPoolLike {
+  modelId: string;
+  label: string;
+  vendor: string;
+  backend: { kind: 'provider'; providerId: string } | { kind: 'agent'; agentId: string };
+}
+
+/**
+ * Provider catalog display names, so the @收藏模型 list names a model exactly
+ * like the model picker does ("国外-免费", not a guessed "@Claude").
+ *
+ * 2026-12-24 user report: "收藏与显示的模型名称不一致" — the picker showed
+ * "国外-免费" while the mention menu showed "@Claude" for the same model.
+ */
+export interface FavoriteModelNames {
+  /** `providerId::modelId` → the model picker row's display name. */
+  models: ReadonlyMap<string, string>;
+  /** providerId → the provider's display name (vendor line). */
+  providers: ReadonlyMap<string, string>;
+}
+
 interface ChatInputProps {
   value: string;
   onChange: (value: string) => void;
@@ -216,10 +251,21 @@ interface ChatInputProps {
   onAddFiles?: (files: File[]) => void;
   /** Callback to remove a file */
   onRemoveFile?: (id: string) => void;
-  /** Available hosts for @ mention */
-  hosts?: Array<{ sessionId: string; hostname: string; label: string; connected: boolean }>;
+  /** Quoted message snippets rendered as standalone chips above the textarea (ChatGPT-style). */
+  quotedSnippets?: ReadonlyArray<{ id: string; text: string }>;
+  /** Callback to remove a quoted snippet chip */
+  onRemoveQuotedSnippet?: (id: string) => void;
+  /** Available Vault hosts for @ mention (all saved hosts, not just active sessions) */
+  hosts?: Array<{ id: string; hostname: string; label: string; connected?: boolean }>;
+  /** Workspace files available for @ mention (basename token + full path). */
+  workspaceFiles?: Array<{ token: string; path: string }>;
+  /** Callback when the user picks a workspace file from the @ mention menu. */
+  onMentionFile?: (file: { token: string; path: string }) => void;
   /** Available Vault → Notes entries for the Mention Note picker */
   notes?: VaultNote[];
+  /** Registries for whole-token @mention highlighting in the composer text. */
+  mentionAgents?: MentionAgentLike[];
+  mentionNotes?: MentionNoteLike[];
   /** Callback when the user picks a note to attach as context */
   onMentionNote?: (note: VaultNote) => void;
   /** User skills currently selected for the next send */
@@ -250,6 +296,21 @@ interface ChatInputProps {
   onThinkingLevelChange?: (level: string) => void;
   /** Hidden retained panels must not leave body-portaled menus open. */
   parked?: boolean;
+  /**
+   * IDE-mode working-folder picker (2026-12-24). Provided only by the terminal
+   * side panel; the workbench owns its own working folder and passes none.
+   */
+  workspacePicker?: React.ReactNode;
+  /**
+   * Shared model pool used to resolve @收藏模型 tokens (the pinned models of
+   * the model picker). Empty = no favorite-model group in the @ menu.
+   */
+  favoriteModelPool?: FavoriteModelPoolLike[];
+  /**
+   * Provider catalog display names, so the @收藏模型 entry reads exactly like
+   * the model picker row ("国外-免费"), not a token guessed from the model id.
+   */
+  favoriteModelNames?: FavoriteModelNames;
 }
 
 const ChatInput: React.FC<ChatInputProps> = ({
@@ -274,10 +335,16 @@ const ChatInput: React.FC<ChatInputProps> = ({
   selectedModelId,
   onModelSelect,
   files = [],
+  quotedSnippets = [],
+  onRemoveQuotedSnippet,
   onAddFiles,
   onRemoveFile,
   hosts = [],
+  workspaceFiles = [],
+  onMentionFile,
   notes = [],
+  mentionAgents = [],
+  mentionNotes = [],
   onMentionNote,
   selectedUserSkills = [],
   userSkills = [],
@@ -291,11 +358,24 @@ const ChatInput: React.FC<ChatInputProps> = ({
   thinkingLevel,
   onThinkingLevelChange,
   parked = false,
+  workspacePicker,
+  favoriteModelPool = [],
+  favoriteModelNames,
 }) => {
   const { t } = useI18n();
   const hasTerminalSelectionAttachment = files.some((file) => file.terminalSelection || file.vaultNoteId);
   const composerDisabled = disabled || isSteering;
   const composerTextRef = useRef(value);
+  // 2026-12-23：@ 内容整体带背景色显示（agent / file / host / note）。
+  // 只在文本含 "@" 时同步镜像，避免普通输入的额外渲染开销。
+  const [mentionMirrorText, setMentionMirrorText] = useState(value.includes('@') ? value : '');
+  const mentionMirrorRef = useRef<HTMLDivElement | null>(null);
+  const syncMentionMirror = useCallback((text: string) => {
+    setMentionMirrorText((prev) => {
+      const next = text.includes('@') ? text : '';
+      return prev === next ? prev : next;
+    });
+  }, []);
   const hasTextStoreRef = useRef<ComposerHasTextStore | null>(null);
   if (hasTextStoreRef.current == null) {
     hasTextStoreRef.current = createComposerHasTextStore(value.trim().length > 0);
@@ -306,8 +386,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const [composerMaxHeight, setComposerMaxHeight] = useState(CHAT_INPUT_MAX_HEIGHT);
   const composerDesiredHeightRef = useRef<number | null>(null);
   // Consolidate menu state into a single discriminated union to prevent multiple menus open simultaneously
-  type ActiveMenu = 'model' | 'thinking' | 'attach' | 'atMention' | 'noteMention' | 'slashCommand' | 'perm' | null;
+  type ActiveMenu = 'model' | 'thinking' | 'attach' | 'atMention' | 'fileMention' | 'noteMention' | 'slashCommand' | 'perm' | null;
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
+  const [fileQuery, setFileQuery] = useState('');
   const [menuPos, setMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const [inputPanelPos, setInputPanelPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [modelPrefs, setModelPrefs] = useState<ComposerModelPrefs>(() => readComposerModelPrefs(pickerScope));
@@ -322,7 +403,58 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const showModelPicker = activeMenu === 'model';
   const showThinkingPicker = activeMenu === 'thinking';
   const showAttachMenu = activeMenu === 'attach';
+  const mentionHosts = useMemo<MentionHostLike[]>(
+    () => hosts.map((host) => ({ label: host.label, hostname: host.hostname })),
+    [hosts],
+  );
+  const mentionNotesResolved = useMemo<MentionNoteLike[]>(
+    () => mentionNotes.length ? mentionNotes : notes.map((note) => ({ title: note.title })),
+    [mentionNotes, notes],
+  );
+  // ⭐ 收藏模型（2026-12-24）：复用模型选择器的置顶列表，与监督控制台同一份
+  // 收藏。@模型 token 用紫色高亮，与 @agent / @文件 区分。
+  const [favoriteModelPrefs, setFavoriteModelPrefs] = useState(() => readComposerModelPrefs(pickerScope).pinned);
+  useEffect(() => subscribeComposerModelPrefs(() => {
+    setFavoriteModelPrefs(readComposerModelPrefs(pickerScope).pinned);
+  }), [pickerScope]);
+  const favoriteModels = useMemo(
+    () => resolveFavoriteModels({
+      pinned: favoriteModelPrefs,
+      modelPool: favoriteModelPool,
+      catalogNames: favoriteModelNames?.models,
+      providerNames: favoriteModelNames?.providers,
+    }),
+    [favoriteModelPrefs, favoriteModelPool, favoriteModelNames],
+  );
+  const mentionModels = useMemo<MentionModelLike[]>(
+    () => favoriteModels.map((model) => ({ token: model.token })),
+    [favoriteModels],
+  );
+  const mentionMirrorActive = useMemo(
+    () => Boolean(mentionMirrorText) && splitMentionSegments(
+      mentionMirrorText, mentionAgents, workspaceFiles,
+      { hosts: mentionHosts, notes: mentionNotesResolved, models: mentionModels },
+    ).some((segment) => segment.mention),
+    [mentionMirrorText, mentionAgents, workspaceFiles, mentionHosts, mentionNotesResolved, mentionModels],
+  );
+  // 镜像层与 textarea 的排印度量必须逐像素一致（padding 会随 skill chips 等变化），
+  // 每次布局后从真实 textarea 同步，避免 @ 高亮块与光标再次错位。
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    const mirror = mentionMirrorRef.current;
+    if (!ta || !mirror) return;
+    const cs = getComputedStyle(ta);
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.padding = cs.padding;
+    mirror.style.fontWeight = cs.fontWeight;
+  }, [mentionMirrorActive, composerHeight, selectedUserSkills.length]);
+  // 2026-12-23：@ 弹出分组折叠菜单，默认全部折叠；只有从「+」菜单指定项打开时才预展开对应组。
+  const [atMentionInitialGroup, setAtMentionInitialGroup] = useState<MentionGroupSpec['id'] | null>(null);
   const showAtMention = activeMenu === 'atMention';
+  const showFileMention = activeMenu === 'fileMention';
   const showNoteMention = activeMenu === 'noteMention';
   const showSlashCommandPicker = activeMenu === 'slashCommand';
   const showPermPicker = activeMenu === 'perm';
@@ -334,6 +466,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
     setSlashQuery('');
     setSlashRange(null);
     setNoteQuery('');
+    setFileQuery('');
   }, []);
 
   useEffect(() => {
@@ -361,6 +494,8 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const attachBtnRef = useRef<HTMLButtonElement>(null);
   const slashPickerListRef = useRef<HTMLDivElement>(null);
   const atMentionListRef = useRef<VariableSizeVirtualListHandle>(null);
+  // 2026-12-24：@分组菜单的键盘控制句柄（上下键选组、回车展开、回车选中）。
+  const atMentionGroupMenuRef = useRef<MentionGroupedMenuHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const getComposerMaxHeight = useCallback(() => {
@@ -490,7 +625,8 @@ const ChatInput: React.FC<ChatInputProps> = ({
       textareaRef.current.value = value;
     }
     syncHasComposerText(value);
-  }, [syncHasComposerText, value]);
+    syncMentionMirror(value);
+  }, [syncHasComposerText, syncMentionMirror, value]);
 
   const commitComposerText = useCallback((next: string) => {
     composerTextRef.current = next;
@@ -499,8 +635,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
       textareaRef.current.value = next;
     }
     syncHasComposerText(next);
+    syncMentionMirror(next);
     onChange(next);
-  }, [onChange, syncHasComposerText]);
+  }, [onChange, syncHasComposerText, syncMentionMirror]);
 
   const parkedRef = useRef(parked);
   useEffect(() => {
@@ -546,6 +683,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
     const previousText = composerTextRef.current;
     composerTextRef.current = newValue;
     syncHasComposerText(newValue);
+    syncMentionMirror(newValue);
     if (composing) return;
     commitComposerText(newValue);
     const caretPosition = textareaRef.current?.selectionStart ?? newValue.length;
@@ -558,6 +696,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
       // Position the popover near the textarea
       const pos = getInputPanelMenuPos();
       if (pos) setInputPanelPos(pos);
+      // 2026-12-25：手打 @ 必须回到「全部折叠」。此前从「+」菜单预展开过某个
+      // 分组后 atMentionInitialGroup 会残留，再打 @ 仍是展开态。
+      setAtMentionInitialGroup(null);
       setActiveMenu('atMention');
       return;
     }
@@ -582,28 +723,38 @@ const ChatInput: React.FC<ChatInputProps> = ({
     }
   }, [commitComposerText, hosts.length, showAtMention, findSlashTrigger, showSlashCommandPicker, closeAllMenus, getInputPanelMenuPos, syncHasComposerText]);
 
-  const handleSelectAtMention = useCallback((host: { label: string; hostname: string }) => {
-    // Replace the trailing @ with @hostname
-    const name = host.label || host.hostname;
+  const insertInlineMentionToken = useCallback((name: string) => {
+    // 2026-12-23：只在末尾有未完成的 @query 时替换它；从「+」菜单选 mention 时
+    // 末尾可能是已完成的 @file/@agent token，不能用 lastIndexOf('@') 误删。
     const currentText = readComposerText();
-    const lastAt = currentText.lastIndexOf('@');
-    const newValue = lastAt >= 0
-      ? currentText.slice(0, lastAt) + `@${name} `
-      : currentText + `@${name} `;
+    const trailingQuery = /(^|\s)@([^\s@]*)$/.exec(currentText);
+    const newValue = trailingQuery
+      ? currentText.slice(0, currentText.length - trailingQuery[2].length - 1) + `@${name} `
+      : `${currentText}${currentText && !currentText.endsWith(' ') ? ' ' : ''}@${name} `;
     commitComposerText(newValue);
     closeAllMenus();
   }, [readComposerText, commitComposerText, closeAllMenus]);
+
+  const handleSelectAtMention = useCallback((host: { label: string; hostname: string }) => {
+    insertInlineMentionToken(host.label || host.hostname);
+  }, [insertInlineMentionToken]);
 
   const handleSelectNoteMention = useCallback((note: VaultNote) => {
     onMentionNote?.(note);
     closeAllMenus();
   }, [onMentionNote, closeAllMenus]);
 
-  const openInputPanelMenu = useCallback((menu: 'atMention' | 'noteMention' | 'slashCommand') => {
+  const openInputPanelMenu = useCallback((
+    menu: 'atMention' | 'fileMention' | 'noteMention' | 'slashCommand',
+    initialGroup: MentionGroupSpec['id'] | null = null,
+  ) => {
     const pos = getInputPanelMenuPos();
     if (!pos) return;
     setMenuPos(null);
     setInputPanelPos(pos);
+    setActiveMenuIndex(0);
+    setAtMentionInitialGroup(initialGroup);
+    if (menu === 'fileMention') setFileQuery('');
     if (menu === 'slashCommand') {
       const currentText = readComposerText();
       const caret = textareaRef.current?.selectionStart ?? currentText.length;
@@ -744,21 +895,10 @@ const ChatInput: React.FC<ChatInputProps> = ({
   // filter produces a different set with the same count (e.g. user types
   // another character into the slash query) — Enter would then commit an
   // unexpected item. Derive a stable key from the visible ids instead.
-  const atMentionKey = useMemo(
-    () => hosts.map((h) => h.sessionId).join('|'),
-    [hosts],
-  );
   const slashCommandKey = useMemo(
     () => slashCommandItems.map(getSlashCommandItemKey).join('|'),
     [slashCommandItems],
   );
-  useEffect(() => {
-    if (showAtMention) setActiveMenuIndex(0);
-  }, [showAtMention, atMentionKey]);
-  useEffect(() => {
-    if (!showAtMention || hosts.length === 0) return;
-    atMentionListRef.current?.scrollToIndex(activeMenuIndex);
-  }, [activeMenuIndex, atMentionKey, hosts.length, showAtMention]);
   useEffect(() => {
     if (showSlashCommandPicker) setActiveMenuIndex(0);
   }, [showSlashCommandPicker, slashCommandKey]);
@@ -789,6 +929,63 @@ const ChatInput: React.FC<ChatInputProps> = ({
     if (!showNoteMention) return;
     noteSearchInputRef.current?.focus();
   }, [showNoteMention]);
+
+  // Workspace file picker for @ mention (2026-12-22). Follows the note/host
+  // popover pattern: search box + virtual list + Enter to insert @basename.
+  const fileMentionItems = useMemo(() => {
+    const q = fileQuery.trim().toLowerCase();
+    return workspaceFiles
+      .filter((file) => !q || file.token.toLowerCase().includes(q))
+      .slice(0, 200);
+  }, [workspaceFiles, fileQuery]);
+  const fileMentionKey = useMemo(
+    () => JSON.stringify(fileMentionItems.map((file) => file.path)),
+    [fileMentionItems],
+  );
+  const fileSearchInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (showFileMention) setActiveMenuIndex(0);
+  }, [showFileMention, fileMentionKey]);
+  useEffect(() => {
+    if (!showFileMention || fileMentionItems.length === 0) return;
+    atMentionListRef.current?.scrollToIndex(activeMenuIndex);
+  }, [activeMenuIndex, fileMentionKey, fileMentionItems.length, showFileMention]);
+  useEffect(() => {
+    if (!showFileMention) return;
+    fileSearchInputRef.current?.focus();
+  }, [showFileMention]);
+
+  const handleSelectFileMention = useCallback((file: { token: string; path: string }) => {
+    // 2026-12-23：@文件统一以内联 @token 出现在对话文本中，不单独显示 chip。
+    // 与 agent/host 一致：先同步写 textarea DOM（commitComposerText），避免点击
+    // 菜单项触发的 onBlur 用旧 DOM 值覆盖新文本；再通知侧栏登记文件正文。
+    insertInlineMentionToken(file.token);
+    onMentionFile?.(file);
+    closeAllMenus();
+  }, [insertInlineMentionToken, onMentionFile, closeAllMenus]);
+
+  const handleFileMentionKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeAllMenus();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const file = fileMentionItems[Math.min(activeMenuIndex, fileMentionItems.length - 1)];
+      if (file) handleSelectFileMention(file);
+      return;
+    }
+    if (fileMentionItems.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveMenuIndex((i) => (i + 1) % fileMentionItems.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveMenuIndex((i) => (i - 1 + fileMentionItems.length) % fileMentionItems.length);
+    }
+  }, [closeAllMenus, fileMentionItems, activeMenuIndex, handleSelectFileMention]);
 
   const handleNoteMentionKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing) return;
@@ -868,27 +1065,13 @@ const ChatInput: React.FC<ChatInputProps> = ({
 
   const handleTextareaKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
-    // @ mention popover keyboard navigation
-    if (showAtMention && hosts.length > 0) {
-      if (e.key === 'ArrowDown') {
+    // 2026-12-24：@分组菜单全键盘可用 —— 上下键在组之间/组内移动，
+    // 回车（或空格）展开当前组，再回车/空格选中条目。
+    // 必须先于发送处理：否则回车会把消息发出去而不是展开菜单。
+    if (showAtMention) {
+      const handled = atMentionGroupMenuRef.current?.handleKey(e.key, e.shiftKey);
+      if (handled) {
         e.preventDefault();
-        setActiveMenuIndex((i) => (i + 1) % hosts.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setActiveMenuIndex((i) => (i - 1 + hosts.length) % hosts.length);
-        return;
-      }
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        const host = hosts[Math.min(activeMenuIndex, hosts.length - 1)];
-        if (host) handleSelectAtMention(host);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closeAllMenus();
         return;
       }
     }
@@ -897,7 +1080,74 @@ const ChatInput: React.FC<ChatInputProps> = ({
       handleSlashCommandKeyDown(e);
       return;
     }
-  }, [showAtMention, hosts, showSlashCommandPicker, menuPos, activeMenuIndex, handleSelectAtMention, handleSlashCommandKeyDown, closeAllMenus]);
+    // 2026-12-23：@短语作为整体，左右方向键直接跳到 @主体前后，不在中间逐字移动。
+    if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const ta = textareaRef.current;
+      if (ta && ta.selectionStart === ta.selectionEnd) {
+        const next = moveCaretAcrossMention({
+          text: ta.value,
+          caret: ta.selectionStart,
+          direction: e.key === 'ArrowLeft' ? 'left' : 'right',
+          agents: mentionAgents,
+          files: workspaceFiles,
+          extras: { hosts: mentionHosts, notes: mentionNotesResolved, models: mentionModels },
+        });
+        if (next != null) {
+          e.preventDefault();
+          ta.setSelectionRange(next, next);
+        }
+      }
+    }
+    // 2026-12-24 用户反馈：@的内容应该作为整体方便删除和修改。
+    // Backspace / Delete 一次吃掉整个 @token（含尾随空格），而不是逐字删。
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      const ta = textareaRef.current;
+      if (ta && ta.selectionStart === ta.selectionEnd) {
+        const caret = ta.selectionStart;
+        const hit = findMentionAtCaret({
+          text: ta.value,
+          caret,
+          agents: mentionAgents,
+          files: workspaceFiles,
+          extras: { hosts: mentionHosts, notes: mentionNotesResolved, models: mentionModels },
+        });
+        // Backspace: caret right after the token or its trailing space → eat
+        // the whole block. Delete: caret right before the `@` → eat the block.
+        const matches = e.key === 'Backspace'
+          ? (caret === hit?.end || caret === hit?.tokenEnd)
+          : caret === hit?.start;
+        if (hit && matches) {
+          e.preventDefault();
+          const next = ta.value.slice(0, hit.start) + ta.value.slice(hit.end);
+          commitComposerText(next);
+          ta.setSelectionRange(hit.start, hit.start);
+        }
+      }
+    }
+  }, [showAtMention, hosts, showSlashCommandPicker, menuPos, activeMenuIndex, handleSelectAtMention, handleSlashCommandKeyDown, closeAllMenus, mentionAgents, workspaceFiles, mentionHosts, mentionNotesResolved, mentionModels, commitComposerText, syncMentionMirror, syncHasComposerText]);
+
+  // 2026-12-24：双击 @token 选中整块，方便直接改写（替代逐字删除）。
+  // 浏览器双击会把选区落在被双击的单词内；用 selectionStart/End 任一落点
+  // 命中整块即可，避免 @file.token 这种带点的文件名只选中半截。
+  const handleTextareaDoubleClick = useCallback((e: React.MouseEvent<HTMLTextAreaElement>) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const extras = { hosts: mentionHosts, notes: mentionNotesResolved, models: mentionModels };
+    for (const caret of [ta.selectionStart ?? 0, ta.selectionEnd ?? 0]) {
+      const hit = findMentionAtOffset({
+        text: ta.value,
+        offset: caret,
+        agents: mentionAgents,
+        files: workspaceFiles,
+        extras,
+      });
+      if (hit) {
+        ta.setSelectionRange(hit.start, hit.tokenEnd);
+        e.preventDefault();
+        return;
+      }
+    }
+  }, [mentionAgents, workspaceFiles, mentionHosts, mentionNotesResolved, mentionModels]);
 
   const handlePaste = useCallback((e: React.ClipboardEvent) => {
     if (composerDisabled) return;
@@ -1093,10 +1343,39 @@ const ChatInput: React.FC<ChatInputProps> = ({
       </div>
       <PromptInput
         onSubmit={handleSubmit}
-        allowEmptySubmit={hasTerminalSelectionAttachment}
+        allowEmptySubmit={hasTerminalSelectionAttachment || quotedSnippets.length > 0}
         className={composerHeight == null ? undefined : 'h-full'}
         inputGroupClassName={composerHeight == null ? undefined : 'h-full'}
       >
+        {/* 引用片段卡片（2026-12-28 用户指定：引用以独立 chip 显示在输入框上方，不直接写成 > 文本） */}
+        {quotedSnippets.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 px-3 pt-2 pb-0.5" data-ai-quoted-snippets="true">
+            {quotedSnippets.map((snippet) => (
+              <div
+                key={snippet.id}
+                className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg border border-border/50 bg-muted/55 pl-2.5 pr-1 text-xs text-foreground/85 shadow-xs"
+                data-ai-quoted-chip="true"
+                title={snippet.text}
+              >
+                <MessageSquare size={12} className="shrink-0 text-muted-foreground/70" />
+                <span className="min-w-0 truncate max-w-[240px]">
+                  {snippet.text.length > 28 ? `${snippet.text.slice(0, 28)}…` : snippet.text}
+                </span>
+                {onRemoveQuotedSnippet && (
+                  <button
+                    type="button"
+                    className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-muted-foreground/70 hover:bg-muted-foreground/15 hover:text-foreground"
+                    onClick={() => onRemoveQuotedSnippet(snippet.id)}
+                    aria-label={t('common.close') || 'Remove quote'}
+                    data-ai-quoted-chip-remove="true"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {/* File attachment chips */}
         {files.length > 0 && (
           <div className="flex gap-1.5 px-3 pt-2 pb-0.5 flex-wrap">
@@ -1201,8 +1480,25 @@ const ChatInput: React.FC<ChatInputProps> = ({
               </div>
             </div>
           )}
+          <MentionHighlightOverlay
+            ref={mentionMirrorRef}
+            text={mentionMirrorText}
+            agents={mentionAgents}
+            fileMentions={workspaceFiles}
+            mentionHosts={mentionHosts}
+            mentionNotes={mentionNotesResolved}
+            mentionModels={mentionModels}
+            className={mentionMirrorActive ? '' : 'invisible'}
+            // MENTION_COMPOSER_METRICS 的内联 fontSize/padding 会覆盖 Tailwind class，
+            // 必须与 InputGroupTextarea 的实际 13px / padding 14px 16px 8px 完全一致，
+            // 否则 @ 高亮块与文字/光标错位（2026-12-23 用户截图反馈）。
+            style={{ fontSize: '13px', lineHeight: '20px', padding: '14px 16px 8px' }}
+          />
           <PromptInputTextarea
             ref={textareaRef}
+            onScroll={(event) => {
+              if (mentionMirrorRef.current) mentionMirrorRef.current.scrollTop = event.currentTarget.scrollTop;
+            }}
             data-ai-chat-composer="true"
             defaultValue={value}
             spellCheck={false}
@@ -1219,68 +1515,129 @@ const ChatInput: React.FC<ChatInputProps> = ({
             }}
             onBlur={() => commitComposerText(readComposerText())}
             onKeyDown={handleTextareaKeyDown}
+            onDoubleClick={handleTextareaDoubleClick}
             placeholder={placeholder || (isStreaming && canSteer ? t('ai.codex.steer.placeholder') : defaultPlaceholder)}
             disabled={composerDisabled}
             className={[
               'field-sizing-fixed',
+              mentionMirrorActive ? 'text-transparent' : undefined,
               selectedUserSkills.length > 0 ? 'pt-1.5' : undefined,
               composerHeight != null ? 'min-h-0 max-h-none flex-1' : undefined,
             ].filter(Boolean).join(' ')}
+            // text-transparent 只隐藏文字让镜像层上色；caret 必须显式上色，否则
+            // 光标继承透明色而看不见（2026-12-23 用户截图反馈）。
+            style={{ caretColor: 'hsl(var(--foreground))' }}
             maxLength={100000}
           />
         </div>
 
-        {/* @ mention popover */}
-        {showAtMention && hosts.length > 0 && inputPanelPos && createPortal(
+        {/* @ grouped collapsible mention menu (default all collapsed) */}
+        {showAtMention && inputPanelPos && createPortal(
+          <>
+            <div className="fixed inset-0 z-[999]" onClick={closeAllMenus} />
+            <MentionGroupedMenu
+              ref={atMentionGroupMenuRef}
+              key={atMentionInitialGroup ?? 'collapsed'}
+              defaultExpanded={atMentionInitialGroup}
+              style={{ left: inputPanelPos.left, bottom: inputPanelPos.bottom }}
+              onClose={closeAllMenus}
+              groups={[
+                {
+                  id: 'model',
+                  label: t('ai.chat.mentionGroupModels'),
+                  icon: '⭐',
+                  items: favoriteModels.map((model) => ({
+                    id: model.modelId,
+                    label: model.label,
+                    // 2026-12-25: 菜单只显示模型名称（无 @ 前缀、无副标题、
+                    // 无 "· routing group" 后缀），选中时仍插入 @token。
+                    onPick: () => insertInlineMentionToken(model.token),
+                  })),
+                },
+                {
+                  id: 'agent',
+                  label: t('ai.chat.mentionGroupAgents'),
+                  icon: '🤖',
+                  items: mentionAgents.map((agent) => {
+                    const label = getAgentMentionLabel(agent);
+                    return {
+                      id: agent.id,
+                      label,
+                      onPick: () => insertInlineMentionToken(label),
+                    };
+                  }),
+                },
+                {
+                  id: 'host',
+                  label: t('ai.chat.mentionGroupHosts'),
+                  icon: '🖥️',
+                  items: hosts.map((host) => ({
+                    id: host.id,
+                    label: host.label || host.hostname,
+                    sublabel: host.hostname !== host.label ? host.hostname : undefined,
+                    connected: Boolean(host.connected),
+                    onPick: () => insertInlineMentionToken(host.label || host.hostname),
+                  })),
+                },
+                {
+                  id: 'file',
+                  label: t('ai.chat.mentionGroupFiles'),
+                  icon: '📄',
+                  items: workspaceFiles.map((file) => ({
+                    id: file.path,
+                    label: file.token,
+                    onPick: () => handleSelectFileMention(file),
+                  })),
+                },
+              ]}
+            />
+          </>,
+          document.body,
+        )}
+
+        {/* Mention Workspace File popover */}
+        {showFileMention && inputPanelPos && createPortal(
           <>
             <div className="fixed inset-0 z-[999]" onClick={closeAllMenus} />
             <div
-              role="listbox"
-              aria-label="Mention host"
-              aria-activedescendant={hosts[activeMenuIndex] ? `at-mention-${hosts[activeMenuIndex].sessionId}` : undefined}
               className="fixed z-[1000] overflow-hidden rounded-lg border border-border/50 bg-popover shadow-lg"
-              style={{ left: inputPanelPos.left, bottom: inputPanelPos.bottom, width: 'auto', minWidth: Math.min(200, inputPanelPos.width), maxWidth: inputPanelPos.width }}
+              style={{ left: inputPanelPos.left, bottom: inputPanelPos.bottom, width: 'auto', minWidth: Math.min(280, inputPanelPos.width), maxWidth: inputPanelPos.width }}
             >
-              <div className="max-h-[280px]" style={{ height: Math.min(280, 8 + hosts.reduce((total, host) => total + (host.label
-                && host.hostname !== host.label
-                && !host.label.includes(host.hostname) ? 52 : 36), 0)) }}>
-                <VariableSizeVirtualList
-                  ref={atMentionListRef}
-                  items={hosts}
-                  getItemHeight={(host) => host.label
-                    && host.hostname !== host.label
-                    && !host.label.includes(host.hostname) ? 52 : 36}
-                  getItemKey={(host) => host.sessionId}
-                  className="h-full"
-                  contentClassName="p-1"
-                  renderItem={(host, idx) => {
-                  const isActive = idx === activeMenuIndex;
-                  const showHostnameLine = host.label
-                    && host.hostname !== host.label
-                    && !host.label.includes(host.hostname);
-                  return (
-                    <button
-                      id={`at-mention-${host.sessionId}`}
-                      type="button"
-                      role="option"
-                      aria-selected={isActive}
-                      onMouseEnter={() => setActiveMenuIndex(idx)}
-                      onClick={() => handleSelectAtMention(host)}
-                      className={`h-full w-full rounded-md px-2 py-1 text-left transition-colors cursor-pointer ${isActive ? 'bg-muted/40' : 'hover:bg-muted/30'}`}
-                    >
-                      <div className="flex items-center gap-2 text-[12px] text-foreground/90">
-                        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${host.connected ? 'bg-green-500' : 'bg-muted-foreground/30'}`} />
-                        <span className="truncate">{host.label || host.hostname}</span>
-                      </div>
-                      {showHostnameLine ? (
-                        <div className="pl-3.5 text-[10px] text-muted-foreground/60 truncate">
-                          {host.hostname}
-                        </div>
-                      ) : null}
-                    </button>
-                  );
-                  }}
+              <div className="p-1.5 border-b border-border/40">
+                <input
+                  ref={fileSearchInputRef}
+                  role="combobox"
+                  aria-label={t('ai.chat.menuMentionWorkspaceFile')}
+                  aria-expanded={true}
+                  type="text"
+                  value={fileQuery}
+                  onChange={(e) => setFileQuery(e.target.value)}
+                  onKeyDown={handleFileMentionKeyDown}
+                  placeholder={t('ai.chat.mentionWorkspaceFileSearch')}
+                  className="w-full h-6 rounded-md bg-muted/40 px-2 text-[12px] text-foreground outline-none placeholder:text-muted-foreground/50"
                 />
+              </div>
+              <div role="listbox" aria-label={t('ai.chat.menuMentionWorkspaceFile')}>
+                {fileMentionItems.length === 0 ? (
+                  <div className="px-3 py-2 text-[11px] text-muted-foreground/60">{t('ai.chat.mentionWorkspaceFileEmpty')}</div>
+                ) : (
+                  <div className="max-h-[280px] overflow-y-auto p-1">
+                    {fileMentionItems.map((file, idx) => (
+                      <button
+                        key={file.path}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === activeMenuIndex}
+                        onMouseEnter={() => setActiveMenuIndex(idx)}
+                        onClick={() => handleSelectFileMention(file)}
+                        className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12px] ${idx === activeMenuIndex ? 'bg-muted/40' : 'hover:bg-muted/30'}`}
+                      >
+                        <FileText size={12} className="shrink-0 text-muted-foreground/60" />
+                        <span className="min-w-0 flex-1 truncate text-foreground/90">{file.token}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </>,
@@ -1475,8 +1832,21 @@ const ChatInput: React.FC<ChatInputProps> = ({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label={t('ai.chat.menuMentionWorkspaceFile')}
+                    disabled={!onMentionFile || workspaceFiles.length === 0}
+                    title={!onMentionFile || workspaceFiles.length === 0 ? t('ai.chat.mentionWorkspaceFileUnavailable') : undefined}
+                    onClick={() => openInputPanelMenu('fileMention')}
+                    className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-[12px] hover:bg-muted/30 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <FileText size={13} className="text-muted-foreground/60" />
+                    <span className="flex-1 text-foreground/85">{t('ai.chat.menuMentionWorkspaceFile')}</span>
+                    {workspaceFiles.length > 0 && <ChevronRight size={10} className="text-muted-foreground/50" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
                     aria-label="Mention host"
-                    onClick={() => openInputPanelMenu('atMention')}
+                    onClick={() => openInputPanelMenu('atMention', 'host')}
                     className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-[12px] hover:bg-muted/30 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <AtSign size={13} className="text-muted-foreground/60" />
@@ -1498,6 +1868,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
               </>,
               document.body,
             )}
+            {workspacePicker}
             <button
               ref={modelBtnRef}
               type="button"
@@ -1801,7 +2172,14 @@ function chatInputPropsAreEqual(prev: ChatInputProps, next: ChatInputProps): boo
     && prev.files === next.files
     && prev.onAddFiles === next.onAddFiles
     && prev.onRemoveFile === next.onRemoveFile
+    && prev.quotedSnippets === next.quotedSnippets
+    && prev.onRemoveQuotedSnippet === next.onRemoveQuotedSnippet
     && prev.hosts === next.hosts
+    // The workspace file list arrives asynchronously (the panel loads it when
+    // the working folder changes). Without this the memo would swallow the
+    // update and the @ file group would stay permanently empty.
+    && prev.workspaceFiles === next.workspaceFiles
+    && prev.onMentionFile === next.onMentionFile
     && prev.notes === next.notes
     && prev.onMentionNote === next.onMentionNote
     && prev.selectedUserSkills === next.selectedUserSkills
@@ -1816,6 +2194,9 @@ function chatInputPropsAreEqual(prev: ChatInputProps, next: ChatInputProps): boo
     && prev.thinkingLevel === next.thinkingLevel
     && prev.onThinkingLevelChange === next.onThinkingLevelChange
     && prev.parked === next.parked
+    && prev.workspacePicker === next.workspacePicker
+    && prev.favoriteModelPool === next.favoriteModelPool
+    && prev.favoriteModelNames === next.favoriteModelNames
   );
 }
 

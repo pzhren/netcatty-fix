@@ -11,6 +11,7 @@ import {
   splitMentionSegments,
   findFileMentionTokenAtCaret,
   resolveFileMentionPaths,
+  moveCaretAcrossMention,
 } from './taskRouter';
 
 test('simple single-shot asks route to 监管模式', () => {
@@ -222,4 +223,28 @@ test('findFileMentionTokenAtCaret covers the token and its trailing space', () =
 test('resolveFileMentionPaths returns known file paths in order, deduped', () => {
   const paths = resolveFileMentionPaths('@notes.txt 再 @report 2024.pdf 又 @notes.txt', MENTION_FILES);
   assert.deepEqual(paths, ['D:/work/notes.txt', 'D:/work/report 2024.pdf']);
+});
+
+test('moveCaretAcrossMention jumps past whole @tokens with Left/Right', () => {
+  const agents = [
+    { id: 'catty', name: 'Catty' },
+    { id: 'discovered_codex', name: 'Codex CLI' },
+    { id: 'discovered_kimi', name: 'Kimi' },
+  ];
+  const files = [{ token: 'build_ppt_v2.py', path: 'D:/work/build_ppt_v2.py' }];
+  // "@Kimi @build_ppt_v2.py " — token offsets: @Kimi [0,5), space 5, @build_ppt_v2.py [6,22), space 22
+  const text = '@Kimi @build_ppt_v2.py ';
+  const move = (caret: number, direction: 'left' | 'right') => moveCaretAcrossMention({
+    text, caret, direction, agents, files,
+  });
+  assert.equal(move(3, 'left'), 0);
+  assert.equal(move(5, 'left'), 0);        // 从 token 尾部跳到 token 前
+  assert.equal(move(6, 'left'), 0);        // 跨过尾随空格也整块跳过
+  assert.equal(move(22, 'left'), 6);       // 跳到 @file 主体前
+  assert.equal(move(15, 'right'), 22);     // 文件 token 内部 → 主体后
+  assert.equal(move(5, 'right'), 22);      // 从前一个空格跨过整个 @file
+  assert.equal(move(0, 'right'), 5);       // @Kimi 起点 → @Kimi 后
+  assert.equal(move(3, 'right'), 5);
+  assert.equal(move(23, 'right'), null);   // 普通文本走浏览器默认行为
+  assert.equal(move(0, 'left'), null);
 });

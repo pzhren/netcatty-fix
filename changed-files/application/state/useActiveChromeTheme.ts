@@ -96,7 +96,9 @@ function buildChromeCss(theme: TerminalTheme): string {
   const rules = CSS_VARS.map((name, index) => `--${name}: ${values[index]} !important`).join("; ");
   return [
     `:root { ${rules}; }`,
-    `:root[data-active-chrome-theme] [data-agent-badge] { border-color: hsl(var(--primary) / 0.2) !important; background-color: hsl(var(--primary) / 0.1) !important; }`,
+    // 对话里的头像传了 transparent（2026-12-08 起要求无底色），不能被主题全局 !important 覆盖；
+    // 2026-12-28 用户反馈 Claude 等头像出现浅蓝方底，正是这条规则覆盖了 bg-transparent。
+    `:root[data-active-chrome-theme] [data-agent-badge]:not([data-agent-badge-transparent="true"]) { border-color: hsl(var(--primary) / 0.2) !important; background-color: hsl(var(--primary) / 0.1) !important; }`,
   ].join("\n");
 }
 

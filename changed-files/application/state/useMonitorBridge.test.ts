@@ -48,7 +48,7 @@ test('sanitizeMonitorSessions keeps workspace/global scope variants', () => {
   assert.equal(rows[1].scope?.hostIds, undefined);
 });
 
-test('sanitizeMonitorSessions strips attachments and keeps only tool names', () => {
+test('sanitizeMonitorSessions strips attachments and keeps tool ids/names without raw args', () => {
   const [row] = sanitizeMonitorSessions([
     makeSession({
       messages: [{
@@ -62,10 +62,28 @@ test('sanitizeMonitorSessions strips attachments and keeps only tool names', () 
       } as unknown as AISession['messages'][number]],
     }),
   ]);
-  assert.deepEqual(row.messages[0].toolCalls, [{ name: 'terminal_execute' }]);
+  assert.deepEqual(row.messages[0].toolCalls, [{ id: 't1', name: 'terminal_execute' }]);
   assert.equal('attachments' in row.messages[0], false);
   assert.equal('data' in row.messages[0], false);
   assert.equal(row.messages[0].content, 'done');
+});
+
+test('sanitizeMonitorSessions includes truncated toolResults for empty-content tool messages', () => {
+  const [row] = sanitizeMonitorSessions([
+    makeSession({
+      messages: [{
+        id: 't1',
+        role: 'tool',
+        content: '',
+        timestamp: 3001,
+        toolResults: [{ toolCallId: 'c1', toolName: 'Bash', content: 'ok'.repeat(1000), isError: false }],
+      } as unknown as AISession['messages'][number]],
+    }),
+  ]);
+  assert.equal(row.messages[0].content, '');
+  assert.equal(row.messages[0].toolResults?.length, 1);
+  assert.equal(row.messages[0].toolResults?.[0]?.toolName, 'Bash');
+  assert.equal(row.messages[0].toolResults?.[0]?.content.length, 1200);
 });
 
 test('sanitizeMonitorSessions caps message count and content length', () => {

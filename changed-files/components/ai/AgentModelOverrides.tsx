@@ -18,6 +18,9 @@ import { canJoinSquad } from './agentSendEligibility';
 import { useAgentDetection } from '../../application/state/agentDetectionStore';
 import { useDynamicAgentModelsVersion } from '../../infrastructure/ai/externalModelCatalog';
 import { AgentModelPicker } from './AgentModelPicker';
+import { AgentEffortPicker } from './AgentEffortPicker';
+import { useAgentEffort } from './useAgentEffort';
+import { modelDisplayLabel } from './modelPickerOptions';
 import type { ExternalAgentConfig } from '../../infrastructure/ai/types';
 import {
   HOST_COLLAB_CONFIG_CHANGED_EVENT,
@@ -71,17 +74,7 @@ export const SquadHostPicker: React.FC<{
   const { detectedIds } = useAgentDetection();
   const dynamicModelsVersion = useDynamicAgentModelsVersion();
   const [config, setConfig] = useState<HostCollabConfig>(() => readHostCollabConfig());
-
-  useEffect(() => {
-    const refresh = () => setConfig(readHostCollabConfig());
-    refresh();
-    window.addEventListener(HOST_COLLAB_CONFIG_CHANGED_EVENT, refresh);
-    window.addEventListener(AGENT_MODEL_OVERRIDES_EVENT, refresh);
-    return () => {
-      window.removeEventListener(HOST_COLLAB_CONFIG_CHANGED_EVENT, refresh);
-      window.removeEventListener(AGENT_MODEL_OVERRIDES_EVENT, refresh);
-    };
-  }, []);
+  const [hostModelId, setHostModelId] = useState('');
 
   const eligible = useMemo(
     () =>
@@ -96,19 +89,29 @@ export const SquadHostPicker: React.FC<{
     [eligible, config.hostAgentId],
   );
 
-  // The host model is derived from the global per-agent model map, never from
-  // a local select. Shown read-only so the user can still see what will run.
+  // The lead agent's model lives in the GLOBAL per-agent map (the same place
+  // the bottom bar writes it). Re-read it whenever the config or the model map
+  // changes so the picker always shows what will actually run.
   useEffect(() => {
-    void dynamicModelsVersion;
-    if (!hostAgent) return;
-    const presets = getAgentModelPresets(hostAgent.command, getExternalAgentSdkBackend(hostAgent));
-    const current = readGlobalAgentModels()[hostAgent.id] || '';
-    const label = current
-      ? (presets.find((preset) => preset.id === current)?.name || current)
-      : t('collab.console.hostModelDefault');
-    setHostModelLabel(label);
-  }, [hostAgent, dynamicModelsVersion, t]);
-  const [hostModelLabel, setHostModelLabel] = useState('');
+    const refresh = () => {
+      const currentConfig = readHostCollabConfig();
+      setConfig(currentConfig);
+      const currentHost = eligible.find((agent) => agent.id === currentConfig.hostAgentId);
+      setHostModelId(currentHost ? (readGlobalAgentModels()[currentHost.id] || '') : '');
+    };
+    refresh();
+    window.addEventListener(HOST_COLLAB_CONFIG_CHANGED_EVENT, refresh);
+    window.addEventListener(AGENT_MODEL_OVERRIDES_EVENT, refresh);
+    return () => {
+      window.removeEventListener(HOST_COLLAB_CONFIG_CHANGED_EVENT, refresh);
+      window.removeEventListener(AGENT_MODEL_OVERRIDES_EVENT, refresh);
+    };
+  }, [eligible]);
+
+  const hostPresets = useMemo(() => {
+    if (!hostAgent) return [];
+    return getAgentModelPresets(hostAgent.command, getExternalAgentSdkBackend(hostAgent));
+  }, [hostAgent, dynamicModelsVersion]);
 
   // Legacy `hostModelId` duplicated the bottom-bar setting — drop it so it can
   // never override the global choice again.
@@ -127,6 +130,45 @@ export const SquadHostPicker: React.FC<{
     });
     setConfig(readHostCollabConfig());
   };
+
+  const setHostModel = (modelId: string) => {
+    if (hostAgent) {
+      writeGlobalAgentModel(hostAgent.id, modelId);
+    }
+  };
+
+  const hostModelLabel = useMemo(() => {
+    if (!hostModelId) return t('collab.console.hostModelDefault');
+    return modelDisplayLabel(hostModelId, hostPresets);
+  }, [hostModelId, hostPresets, t]);
+
+  const hostEffort = useAgentEffort(hostAgent?.id ?? '');
+  const hostModelPicker = hostAgent ? (
+    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <AgentModelPicker
+        presets={hostPresets}
+        current={hostModelId}
+        onChange={setHostModel}
+        defaultLabel={t('collab.console.hostModelDefault')}
+        emptyText={t('agentModels.noMatch')}
+        ariaLabel={t('aiWorkbench.squadHostModel')}
+        dataAttrName="data-squad-host-model-select"
+        dataId={hostAgent.id}
+        className="min-w-0 flex-1 cursor-pointer rounded-md border border-border bg-background px-1 py-0.5 text-[10.5px] outline-none"
+      />
+      <AgentEffortPicker
+        agentId={hostAgent.id}
+        modelId={hostModelId}
+        presets={hostPresets}
+        current={hostEffort}
+        onChange={() => undefined}
+        defaultLabel={t('agentModels.effortDefault')}
+        ariaLabel={t('agentModels.effortLabel')}
+        title={t('agentModels.effortLabel')}
+        className="w-[86px] shrink-0 cursor-pointer rounded-md border border-border bg-background px-1 py-0.5 text-[10.5px] outline-none"
+      />
+    </div>
+  ) : null;
 
   const select = (
     <select
@@ -153,7 +195,7 @@ export const SquadHostPicker: React.FC<{
         >
           <span className="shrink-0 text-[10px] text-muted-foreground">👑</span>
           {select}
-          {hostModelLabel && (
+          {hostModelLabel && hostAgent && (
             <span
               className="max-w-[92px] shrink-0 truncate text-[9.5px] text-muted-foreground"
               title={`${t('aiWorkbench.squadHostModel')}: ${hostModelLabel}`}
@@ -176,13 +218,7 @@ export const SquadHostPicker: React.FC<{
       {hostAgent && (
         <div className="flex items-center gap-2 py-1" data-squad-host-model="true">
           <span className="shrink-0 text-[10.5px] text-muted-foreground">{t('aiWorkbench.squadHostModel')}</span>
-          <span
-            className="min-w-0 flex-1 truncate text-[10.5px] text-muted-foreground"
-            title={hostModelLabel}
-            data-squad-host-model-readonly="true"
-          >
-            {hostModelLabel}
-          </span>
+          {hostModelPicker}
         </div>
       )}
     </div>
@@ -259,10 +295,19 @@ export const AgentModelOverrides: React.FC<AgentModelOverridesProps> = ({
   };
 
   const applyHostModelToAll = () => {
-    const modelId = config.hostModelId || '';
+    // The lead agent's model is whatever the GLOBAL per-agent map says for
+    // `hostCollab.hostAgentId`. `hostCollab.hostModelId` is legacy and always
+    // cleared, so reading it is what made every executor fall back to
+    // "CLI 默认模型" instead of the lead's real model.
+    const hostAgentId = config.hostAgentId;
+    const hostModelId = hostAgentId ? (models[hostAgentId] || '') : '';
+    if (!hostAgentId || !hostModelId) {
+      toast.error(t('collab.console.hostModelMissing', { defaultValue: '请先为主持 Agent 选择模型' }));
+      return;
+    }
     const targets = rows.map((row) => row.id);
     if (targets.length === 0) return;
-    writeGlobalAgentModels(Object.fromEntries(targets.map((id) => [id, modelId])));
+    writeGlobalAgentModels(Object.fromEntries(targets.map((id) => [id, hostModelId])));
     refresh();
     toast.success(t('collab.console.executorModelsApplied', { n: String(targets.length) }));
   };
@@ -291,28 +336,63 @@ export const AgentModelOverrides: React.FC<AgentModelOverridesProps> = ({
       ) : (
         <div className="space-y-1">
           {rows.map((row) => (
-            <div key={row.id} className="flex items-center gap-1.5" data-agent-model-row={row.id}>
-              <span className="w-20 shrink-0 truncate text-[10.5px] text-muted-foreground" title={row.name}>
-                {row.name}
-              </span>
-              <AgentModelPicker
-                presets={row.presets}
-                current={row.current}
-                onChange={(value) => setModel(row.id, value)}
-                defaultLabel={t('collab.console.hostModelDefault')}
-                emptyText={t('agentModels.noMatch')}
-                ariaLabel={row.name}
-                dataAttrName="data-agent-model-select"
-                dataId={row.id}
-                className="min-w-0 flex-1 cursor-pointer rounded-md border border-border bg-background px-1 py-0.5 text-[10.5px] outline-none"
-              />
-            </div>
+            <AgentModelOverrideRow
+              key={row.id}
+              row={row}
+              t={t}
+              setModel={setModel}
+            />
           ))}
         </div>
       )}
       <p className="mt-1 text-[10px] leading-snug text-muted-foreground/70">
         {t('agentModels.hint')}
       </p>
+    </div>
+  );
+};
+
+interface AgentModelOverrideRowProps {
+  row: {
+    id: string;
+    name: string;
+    presets: ReturnType<typeof getAgentModelPresets>;
+    current: string;
+    hasCurrentOption: boolean;
+  };
+  t: Translate;
+  setModel: (id: string, modelId: string) => void;
+}
+
+const AgentModelOverrideRow: React.FC<AgentModelOverrideRowProps> = ({ row, t, setModel }) => {
+  const effort = useAgentEffort(row.id);
+  return (
+    <div className="flex items-center gap-1.5" data-agent-model-row={row.id}>
+      <span className="w-16 shrink-0 truncate text-[10.5px] text-muted-foreground" title={row.name}>
+        {row.name}
+      </span>
+      <AgentModelPicker
+        presets={row.presets}
+        current={row.current}
+        onChange={(value) => setModel(row.id, value)}
+        defaultLabel={t('collab.console.hostModelDefault')}
+        emptyText={t('agentModels.noMatch')}
+        ariaLabel={row.name}
+        dataAttrName="data-agent-model-select"
+        dataId={row.id}
+        className="min-w-0 flex-1 cursor-pointer rounded-md border border-border bg-background px-1 py-0.5 text-[10.5px] outline-none"
+      />
+      <AgentEffortPicker
+        agentId={row.id}
+        modelId={row.current}
+        presets={row.presets}
+        current={effort}
+        onChange={() => undefined}
+        defaultLabel={t('agentModels.effortDefault')}
+        ariaLabel={t('agentModels.effortLabel')}
+        title={t('agentModels.effortLabel')}
+        className="w-[78px] shrink-0 cursor-pointer rounded-md border border-border bg-background px-1 py-0.5 text-[10.5px] outline-none"
+      />
     </div>
   );
 };

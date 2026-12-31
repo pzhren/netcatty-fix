@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { registerAppHandlers } from './appHandlersBridge';
 import { publishAppLocalUi } from './appLocalUiStore';
 import { activeTabStore, toEditorTabId, fromEditorTabId, isEditorTabId } from '../state/activeTabStore';
+import { selectReusableHostSession } from '../ai/reuseHostSession';
 import { useAutoSync } from '../state/useAutoSync';
 import { useManagedSourceSync } from '../state/useManagedSourceSync';
 import { usePortForwardingState } from '../state/usePortForwardingState';
@@ -1481,6 +1482,15 @@ export function AppSideEffects() {
    * 丢弃（反过来也一样）。不带 epoch 即「先到先得」，后者复用同一 slot。
    */
   const handleConnectWorkbenchHost = useCallback((host: Host) => {
+    // 复用同一台服务器已有会话（2026-12-29）：实验室服务器可能因重复 SSH 登录封禁 IP。
+    // 已连接或正在连接的会话直接复用，不再新建 hidden session、不再重复 startSSHSession。
+    const reusable = selectReusableHostSession(sessionsRef.current, host, {
+      preferredSessionId: activeTabStore.getActiveTabId() || undefined,
+    });
+    if (reusable) {
+      startWorkbenchSessionStatusSync(reusable.id);
+      return reusable.id;
+    }
     const sessionId = handleConnectToHost(host, false, true);
     if (!sessionId || typeof sessionId !== 'string') return sessionId;
     // 标记该会话由工作台直连发起：若主进程要求校验主机密钥，由下面的兜底监听应答，
@@ -1598,6 +1608,21 @@ export function AppSideEffects() {
   }, [handleAddKnownHost]);
 
   const openHostForVaultAgent = useCallback((host: Host, isExternalMcpCall: boolean) => {
+    // 2026-12-28 用户要求：host_open 先复用同主机已连接会话，避免同一台服务器
+    // 反复新开终端 tab。复用不新建 tab、不抢主窗口焦点；会话生命周期仍归用户，
+    // 不会纳入 host_open 的闲置自动关闭（主进程靠 result.reused 区分）。
+    const reusable = selectReusableHostSession(sessionsRef.current, host, {
+      preferredSessionId: activeTabStore.getActiveTabId() || undefined,
+    });
+    if (reusable) {
+      return {
+        ok: true as const,
+        sessionId: reusable.id,
+        host,
+        reused: true as const,
+        sessionStatus: reusable.status as 'connected' | 'connecting',
+      };
+    }
     // Silent sessions only apply to actual external MCP clients (chatSessionId
     // equals the reserved external-MCP scope). The in-app Catty AI chat's
     // host_open always opens a visible tab, as documented.
@@ -1655,7 +1680,7 @@ export function AppSideEffects() {
     startTunnel,
     stopTunnel,
     stopRuleTunnels,
-    openHost: openHostForVaultAgent,
+    openHost: openHostForVaultAgent, // returns sessionStatus so callers never re-dial a connecting session
     closeSession: closeSessionForVaultAgent,
     getScriptSessionMeta: (sessionId) => sessions.find((session) => session.id === sessionId),
   });

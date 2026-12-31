@@ -1135,7 +1135,7 @@ export function handleConnectToHostImpl(getCtx: AppContextGetter, host: Host, hi
 
     const protocol = resolveEffectiveTerminalProtocol(effectiveHost);
     const resolvedAuth = resolveHostAuth({ host: effectiveHost, keys, identities });
-    const sessionId = connectToHost(effectiveHost, { hidden });
+    const sessionId = connectToHost(effectiveHost, { hidden, origin });
     addConnectionLog({
       sessionId,
       hostId: host.id,

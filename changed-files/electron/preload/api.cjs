@@ -1946,7 +1946,7 @@ function createPreloadApi(ctx) {
     return ipcRenderer.invoke("netcatty:ai:vault-agent:response", { requestId, result });
   },
   // SDK external agent streaming
-  aiSdkAgentStream: async (requestId, chatSessionId, sdkBackend, prompt, cwd, providerId, model, existingSessionId, historyMessages, images, toolIntegrationMode, defaultTargetSession, userSkillsContext, agentEnv, agentCommand, codexRuntime, permissionMode, codebuddyOptions) => {
+  aiSdkAgentStream: async (requestId, chatSessionId, sdkBackend, prompt, cwd, providerId, model, existingSessionId, historyMessages, images, toolIntegrationMode, defaultTargetSession, userSkillsContext, agentEnv, agentCommand, codexRuntime, permissionMode, codebuddyOptions, noTools) => {
     const advanced = codebuddyOptions && typeof codebuddyOptions === "object"
       ? {
           effort: codebuddyOptions.effort,
@@ -1976,6 +1976,7 @@ function createPreloadApi(ctx) {
       agentCommand,
       codexRuntime,
       permissionMode,
+      noTools: noTools === true,
       ...advanced,
     });
   },
@@ -2139,11 +2140,18 @@ function createPreloadApi(ctx) {
   monitorGetStatus: () => ipcRenderer.invoke("netcatty:monitor:get-status"),
   monitorSetConfig: (patch) => ipcRenderer.invoke("netcatty:monitor:set-config", patch),
   monitorPushSnapshot: (payload) => ipcRenderer.send("netcatty:monitor:push-snapshot", payload),
+  monitorEnsureLocalArtifact: (url) => ipcRenderer.invoke("netcatty:monitor:ensure-local-artifact", url),
   monitorOnSend: (cb) => {
     const handler = (_event, payload) => cb(payload);
     ipcRenderer.on("netcatty:monitor:send", handler);
     return () => ipcRenderer.removeListener("netcatty:monitor:send", handler);
   },
+  monitorOnSteer: (cb) => {
+    const handler = (_event, payload) => cb(payload);
+    ipcRenderer.on("netcatty:monitor:steer", handler);
+    return () => ipcRenderer.removeListener("netcatty:monitor:steer", handler);
+  },
+  monitorSteerResult: (payload) => ipcRenderer.send("netcatty:monitor:steer-result", payload),
   monitorDrainPending: () => ipcRenderer.invoke("netcatty:monitor:drain-pending"),
   monitorAckPending: (id) => ipcRenderer.invoke("netcatty:monitor:ack-pending", id),
   monitorOnEnsureAiPanel: (cb) => {

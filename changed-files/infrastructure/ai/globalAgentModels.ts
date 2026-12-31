@@ -22,6 +22,7 @@
  */
 import { localStorageAdapter, LOCAL_STORAGE_ADAPTER_CHANGED_EVENT } from '../persistence/localStorageAdapter';
 import { STORAGE_KEY_AI_AGENT_MODEL_MAP } from '../config/storageKeys';
+import { splitModelEffort } from './agentEffortPrefs';
 import {
   readHostCollabConfig,
   writeHostCollabConfig,
@@ -143,20 +144,26 @@ function writeAgentModelMapPatch(patch: Record<string, string>): void {
   }
 }
 
-/** Write one agent's model to BOTH stores and notify every mounted UI. */
+/** Write one agent's model to BOTH stores and notify every mounted UI.
+ *  Effort is stored separately (agentEffortPrefs), so strip any legacy
+ *  `<id>/<effort>` suffix before persisting. */
 export function writeGlobalAgentModel(agentId: string, modelId: string): void {
   if (!agentId) return;
-  writeAgentModelMapPatch({ [agentId]: modelId });
-  applyExecutorModelsPatch({ [agentId]: modelId });
+  const pureModelId = splitModelEffort(modelId).modelId;
+  writeAgentModelMapPatch({ [agentId]: pureModelId });
+  applyExecutorModelsPatch({ [agentId]: pureModelId });
   notify([agentId]);
 }
 
 /** Batch write (the config panel's Save button). Untouched agents stay intact. */
 export function writeGlobalAgentModels(models: Record<string, string>): void {
-  const entries = Object.entries(models).filter(([id]) => !!id);
+  const entries = Object.entries(models)
+    .filter(([id]) => !!id)
+    .map(([id, modelId]) => [id, splitModelEffort(modelId).modelId] as [string, string]);
   if (entries.length === 0) return;
-  writeAgentModelMapPatch(Object.fromEntries(entries));
-  applyExecutorModelsPatch(Object.fromEntries(entries));
+  const patch = Object.fromEntries(entries);
+  writeAgentModelMapPatch(patch);
+  applyExecutorModelsPatch(patch);
   notify(entries.map(([id]) => id));
 }
 

@@ -178,3 +178,93 @@ describe('isFolderMenuGroupCollapsed', () => {
     expect(isFolderMenuGroupCollapsed({ '': true }, '')).toBe(false);
   });
 });
+
+describe('会话工作目录归属不随终端实时 cwd 漂移（2026-12-30 用户反馈修复）', () => {
+  const base = {
+    hosts: [host({ group: 'PCL' })],
+    sessionMeta: {},
+    dossiers: {},
+    chatAnchor: 't1',
+    liveSessionId: 't1',
+    localLabel: '本地',
+    lostLabel: '已断开的连接',
+  };
+
+  it('终端 cd 回 /home/pzhren 时，绑定 multi-agent 的会话仍归入 multi-agent', () => {
+    const tree = buildHistoryTree({
+      ...base,
+      aiSessions: [chat({ id: 'c1' })],
+      sessions: [terminal({ lastCwd: '/home/pzhren', pendingInitialCwd: '/home/pzhren/code/multi-agent' })],
+    });
+    expect(tree[0].workspaces[0].label).toBe('multi-agent');
+  });
+
+  it('持久化的会话 meta.workDir 优先于终端实时 lastCwd', () => {
+    const tree = buildHistoryTree({
+      ...base,
+      sessionMeta: { c1: { workDir: '/home/pzhren/code/multi-agent' } },
+      aiSessions: [chat({ id: 'c1' })],
+      sessions: [terminal({ lastCwd: '/home/pzhren' })],
+    });
+    expect(tree[0].workspaces[0].label).toBe('multi-agent');
+  });
+
+  it('当前会话使用连接 workDir（activeWorkDir），不串用同主机其他 dossier 目录也不污染别的会话', () => {
+    const tree = buildHistoryTree({
+      ...base,
+      activeWorkDir: '/srv/multi-agent',
+      aiSessions: [
+        chat({ id: 'c1', scope: { type: 'terminal', targetId: 't1' } }),
+        chat({ id: 'c2', scope: { type: 'terminal', targetId: 't2' } }),
+      ],
+      sessions: [
+        terminal({ id: 't1', lastCwd: '/home/pzhren' }),
+        terminal({ id: 't2', lastCwd: '/work/other-proj' }),
+      ],
+      dossiers: {
+        t99: { kind: 'server', hostId: 'h1', workDir: '/home/pzhren', updatedAt: 99 },
+      },
+      chatAnchor: 't1',
+      liveSessionId: 't1',
+    });
+    const ws = tree[0].workspaces;
+    expect(ws.map((w) => w.label).sort()).toEqual(['multi-agent', 'other-proj']);
+    const multi = ws.find((w) => w.label === 'multi-agent');
+    expect(multi?.items.map((i) => i.session.id)).toEqual(['c1']);
+  });
+});
+
+describe('跨重连老会话按当前展示会话与手动指定目录归组（第二轮修复）', () => {
+  const base = {
+    hosts: [host({ group: 'PCL' })],
+    sessionMeta: {},
+    dossiers: {},
+    chatAnchor: 't-anchor-other',
+    liveSessionId: 't-live-new',
+    localLabel: '本地',
+    lostLabel: '已断开的连接',
+  };
+
+  it('会话 scope.targetId 与连接 chatScopeId 不一致，但它是当前展示的会话时，应用 activeWorkDir', () => {
+    const tree = buildHistoryTree({
+      ...base,
+      activeAiSessionId: 'c1',
+      activeWorkDir: '/home/pzhren/renpengzhen/code/multi-agent',
+      aiSessions: [chat({ id: 'c1', scope: { type: 'terminal', targetId: 't-old-anchor' } })],
+      sessions: [terminal({ id: 't-old-anchor', lastCwd: '/home/pzhren' })],
+    });
+    expect(tree[0].workspaces[0].label).toBe('multi-agent');
+  });
+
+  it('手动指定的 meta.workDir 优先于 activeWorkDir（不被自动逻辑覆盖）', () => {
+    const tree = buildHistoryTree({
+      ...base,
+      activeAiSessionId: 'c1',
+      activeWorkDir: '/srv/auto-dir',
+      sessionMeta: { c1: { workDir: '/srv/manual-dir', manualWorkDir: true } },
+      aiSessions: [chat({ id: 'c1', scope: { type: 'terminal', targetId: 't-old-anchor' } })],
+      sessions: [terminal({ id: 't-old-anchor', lastCwd: '/home/pzhren' })],
+    });
+    expect(tree[0].workspaces[0].label).toBe('manual-dir');
+  });
+});

@@ -25,6 +25,7 @@ import type { AITerminalSessionInfo } from '../../domain/buildAITerminalSessionI
 import { getSessionSnapshot } from '../../application/state/sessionSnapshotStore';
 import { stopAgentTurn } from '../../infrastructure/ai/harness/agentStop';
 import { generateId } from '../AIChatSidePanelHelpers';
+import { composeAgentModelSelection } from '../../infrastructure/ai/agentEffortPrefs';
 import {
   shouldUseStoredAgentModel,
   normalizeStoredAgentModelSelection,
@@ -216,13 +217,17 @@ function resolveExternalSelectedModel(
 ): string | undefined {
   const stored = aiConfig.agentModelMap[agentConfig.id];
   const presets = getAgentModelPresetsSafe(agentConfig);
+  const effort = aiConfig.agentThinkingMap?.[agentConfig.id] || '';
+  const compose = (model: string | undefined) => model
+    ? composeAgentModelSelection({ modelId: model, effort, presets })
+    : undefined;
   if (stored && shouldUseStoredAgentModel(stored, presets, agentConfig)) {
-    return normalizeStoredAgentModelSelection(stored, presets) ?? stored;
+    return compose(normalizeStoredAgentModelSelection(stored, presets) ?? stored);
   }
   if (presets.length > 0) {
-    return resolveAgentModelSelection(presets[0]);
+    return compose(resolveAgentModelSelection(presets[0]));
   }
-  return stored;
+  return compose(stored);
 }
 
 function getAgentModelPresetsSafe(agentConfig: ExternalAgentConfig): Array<{ id: string; name: string }> {
@@ -305,7 +310,13 @@ export function useAIMonitorCoordinatorRuntime(deps: RuntimeDeps): null {
         if (runTaskModel?.modelId) {
           if (isExternalAgent) {
             // External CLIs authenticate themselves — only the model id applies.
-            sendSelectedAgentModel = runTaskModel.modelId;
+            // Keep the agent's independently configured effort when the run
+            // override specifies a bare model id.
+            sendSelectedAgentModel = composeAgentModelSelection({
+              modelId: runTaskModel.modelId,
+              effort: cfg.agentThinkingMap?.[sendAgentId] || '',
+              presets: getAgentModelPresetsSafe(agentConfig!),
+            });
           } else {
             const overrideProvider = runTaskModel.providerId
               ? cfg.providers.find((provider) => provider.id === runTaskModel.providerId)

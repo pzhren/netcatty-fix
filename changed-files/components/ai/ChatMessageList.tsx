@@ -7,8 +7,9 @@
  * Thinking blocks are collapsible.
  */
 
-import { AlertCircle, BookOpen, Check, Copy, FileText, GitBranch, Pencil, RotateCcw, SquareTerminal, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlertCircle, BookOpen, Check, Copy, FileText, GitBranch, MessageSquarePlus, Pencil, RotateCcw, SquareTerminal, X, ZoomIn, ZoomOut } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useI18n } from '../../application/i18n/I18nProvider';
 import type { ChatMessage, ToolCall as AgentToolCall } from '../../infrastructure/ai/types';
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog';
@@ -18,6 +19,7 @@ import {
   ConversationScrollButton,
 } from '../ai-elements/conversation';
 import { LazyMessageResponse } from '../ai-elements/LazyMessageResponse';
+import LocalArtifactCards from './LocalArtifactCards';
 import { Message, MessageContent } from '../ai-elements/messageShell';
 import {
   AI_MARKDOWN_WARMUP_INITIAL_DELAY_MS,
@@ -29,6 +31,8 @@ import { ToolCall } from '../ai-elements/tool-call';
 import ThinkingBlock from './ThinkingBlock';
 import AgentActivityGroup from './AgentActivityGroup';
 import ToolCallGroup from './ToolCallGroup';
+import ProcessStepsGroup from './ProcessStepsGroup';
+import { buildProcessRenderBlocks } from '../../domain/chatProcessBlocks';
 import { CodexUserInputCard } from './CodexUserInputCard';
 import { CodebuddyElicitationCard } from './CodebuddyElicitationCard';
 import {
@@ -87,6 +91,9 @@ import {
 } from '../../domain/chatJumpNav';
 import ChatJumpNav from './ChatJumpNav';
 import { AssistantChatAvatar, UserChatAvatar } from './ChatAvatars';
+import { MentionSegments } from './MentionHighlightOverlay';
+import { splitWorkspaceContextText } from './workspaceFileUtils';
+import type { FileMentionLike, MentionAgentLike } from '../../application/ai/taskRouter';
 import type { AgentIconSource } from '../../domain/agentIcon';
 
 const BUILTIN_ASSISTANT_ICON: AgentIconSource = { type: 'builtin', name: 'Catty Agent' };
@@ -100,6 +107,9 @@ interface ChatMessageListProps {
   notes?: VaultNote[];
   hosts?: Host[];
   snippets?: Snippet[];
+  /** Registries for inline whole-token @mention background highlighting. */
+  mentionAgents?: MentionAgentLike[];
+  mentionFiles?: FileMentionLike[];
   onOpenVaultNote?: (noteId: string) => void;
   onOpenVaultHost?: (hostId: string) => void;
   onOpenVaultSnippet?: (snippetId: string) => void;
@@ -148,6 +158,38 @@ export function shouldRenderAssistantAsPlainText(options: {
 }
 
 const ASSISTANT_PLAIN_TEXT_CLASS = 'whitespace-pre-wrap break-words text-[13px] leading-[1.45]';
+/**
+ * 2026-12-23：用户消息里的 @ 内容整体以背景色显示，和普通文本区分。
+ * 只解析任务部分（📎 上下文块之前），避免内嵌文件正文里的 @ 被误高亮。
+ */
+const MentionUserMessage: React.FC<{
+  text: string;
+  agents: MentionAgentLike[];
+  files: FileMentionLike[];
+  hosts: Host[];
+  notes: VaultNote[];
+}> = ({ text, agents, files, hosts, notes }) => {
+  const { task, context } = useMemo(() => splitWorkspaceContextText(text), [text]);
+  const mentionHosts = useMemo(
+    () => hosts.map((host) => ({ label: host.label, hostname: host.hostname })),
+    [hosts],
+  );
+  const mentionNotes = useMemo(
+    () => notes.map((note) => ({ title: note.title })),
+    [notes],
+  );
+  return <>
+    <MentionSegments
+      text={task}
+      agents={agents}
+      fileMentions={files}
+      mentionHosts={mentionHosts}
+      mentionNotes={mentionNotes}
+    />
+    {context ? <span>{context}</span> : null}
+  </>;
+};
+
 
 const MESSAGE_ACTION_BTN_CLASS =
   'inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-accent/15 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40';
@@ -182,7 +224,7 @@ function MessageActionsRow(props: {
 
   return (
     <div
-      className={`flex items-center gap-1 py-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 ${isUser ? 'justify-end' : ''}`}
+      className={`flex items-center gap-1 py-0.5 opacity-80 transition-opacity hover:opacity-100 focus-within:opacity-100 ${isUser ? 'justify-end' : ''}`}
       data-chat-message-actions="true"
       data-chat-message-actions-role={message.role}
     >
@@ -247,14 +289,16 @@ function MessageActionsRow(props: {
           onClick={() => onQuoteMessage(text)}
           title={t('ai.chat.msgQuote')}
           aria-label={t('ai.chat.msgQuote')}
-          className={MESSAGE_ACTION_BTN_CLASS}
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-4 text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/40"
           data-chat-message-quote="true"
         >
           {/* 实心双引号：lucide 的 Quote 是描边轮廓，在 12px 下几乎看不清。
-              直接用 fill=currentColor 的 path，保证小尺寸下是「实心」而非线框。 */}
+              直接用 fill=currentColor 的 path，保证小尺寸下是「实心」而非线框。
+              2026-12-28：加常驻文字标签——原来只有 hover 才显示的小图标，
+              用户反馈「缺少添加到对话/引用功能」。 */}
           <svg
-            width={12}
-            height={12}
+            width={11}
+            height={11}
             viewBox="0 0 24 24"
             fill="currentColor"
             aria-hidden="true"
@@ -263,6 +307,7 @@ function MessageActionsRow(props: {
             <path d="M10.2 5H5.6C4.72 5 4 5.72 4 6.6v5.2c0 .88.72 1.6 1.6 1.6h2.62c-.1 1.9-1 3.2-2.96 3.94a.9.9 0 0 0-.5 1.2c.18.44.68.66 1.13.5C8.9 18.05 10.4 15.6 10.4 11.6V6.6A1.6 1.6 0 0 0 10.2 5Z" />
             <path d="M20.2 5h-4.6c-.88 0-1.6.72-1.6 1.6v5.2c0 .88.72 1.6 1.6 1.6h2.62c-.1 1.9-1 3.2-2.96 3.94a.9.9 0 0 0-.5 1.2c.18.44.68.66 1.13.5C18.9 18.05 20.4 15.6 20.4 11.6V6.6A1.6 1.6 0 0 0 20.2 5Z" />
           </svg>
+          <span>{t('ai.chat.msgQuote')}</span>
         </button>
       )}
     </div>
@@ -325,6 +370,8 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
   notes = [],
   hosts = [],
   snippets = [],
+  mentionAgents = [],
+  mentionFiles = [],
   onOpenVaultNote,
   onOpenVaultHost,
   onOpenVaultSnippet,
@@ -337,6 +384,29 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
 }) => {
   // Track pending approvals from the approval gate
   const [pendingApprovals, setPendingApprovals] = useState<Map<string, ApprovalRequest>>(new Map());
+  // 2026-12-28：消息正文右键「添加到对话 / 引用」菜单。用户习惯右键而不是拖选
+  // 或悬停找小图标。若右键时已有选区且落在该消息内，则优先提供「引用选中部分」。
+  const [msgContextMenu, setMsgContextMenu] = useState<{
+    x: number;
+    y: number;
+    fullText: string;
+    selectedText: string | null;
+  } | null>(null);
+  useEffect(() => {
+    if (!msgContextMenu) return;
+    const close = () => setMsgContextMenu(null);
+    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') close(); };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('blur', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [msgContextMenu]);
   const [resolvedApprovals, setResolvedApprovals] = useState<Map<string, boolean>>(new Map());
   const [pendingCodexInteractions, setPendingCodexInteractions] = useState<Map<string, CodexAppServerInteraction>>(new Map());
   const [pendingCodebuddyElicitations, setPendingCodebuddyElicitations] = useState<Map<string, CodebuddyElicitation>>(new Map());
@@ -710,7 +780,8 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
             {t('ai.chat.loadEarlierMessages').replace('{n}', String(hiddenMessageCount))}
           </button>
         )}
-        {displayedMessages.map((message, idx) => {
+        {(() => {
+          const renderSingleMessage = (message: ChatMessage, idx: number, opts?: { expandedToolDetails?: boolean }) => {
           if (message.role === 'tool') {
             // Group consecutive tool messages into a collapsible section
             // Skip if this is NOT the first in a consecutive run
@@ -788,19 +859,15 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
               );
             };
 
-            if (groupTotal === 1) {
-              return (
-                <div key={`tool-group-${message.id}`} className="py-0.5">
-                  {renderToolResultItem(toolResults[0])}
-                </div>
-              );
-            }
-
+            // 2026-12-28 用户要求：agent 执行过程中的中间工具调用默认折叠，可展开看详情。
+            // 原来 groupTotal === 1 直接平铺（Claude Code 一次一工具 → 整屏都是工具卡片），
+            // 现统一收进 ToolCallGroup 且默认收起；审批确认卡走下方独立分支不受影响。
+            void hasAssistantAfter;
             return (
               <ToolCallGroup
                 key={`tool-group-${message.id}`}
                 count={groupTotal}
-                defaultExpanded={!hasAssistantAfter}
+                defaultExpanded={opts?.expandedToolDetails ?? false}
               >
                 {toolResults.map(renderToolResultItem)}
               </ToolCallGroup>
@@ -849,6 +916,23 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
               <Message
                 className="min-w-0 flex-1"
                 from={message.role}
+                onContextMenu={(event) => {
+                  if (!onQuoteMessage || !message.content.trim()) return;
+                  event.preventDefault();
+                  const menuX = Math.min(event.clientX, window.innerWidth - 210);
+                  const menuY = Math.min(event.clientY, window.innerHeight - 140);
+                  let selected: string | null = null;
+                  const sel = window.getSelection();
+                  if (sel && !sel.isCollapsed) {
+                    const text = sel.toString().trim();
+                    const anchor = sel.anchorNode;
+                    const hostEl = event.currentTarget;
+                    if (text && anchor && hostEl.contains(anchor.nodeType === 1 ? (anchor as Element) : anchor.parentElement)) {
+                      selected = text;
+                    }
+                  }
+                  setMsgContextMenu({ x: menuX, y: menuY, fullText: message.content, selectedText: selected });
+                }}
               >
               <MessageContent from={message.role}>
                 {/* Thinking block */}
@@ -912,7 +996,15 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
 
                 {message.content && (
                   isUser
-                    ? <div className={ASSISTANT_PLAIN_TEXT_CLASS} data-ai-chat-plain-body="user">{message.content}</div>
+                    ? <div className={ASSISTANT_PLAIN_TEXT_CLASS} data-ai-chat-plain-body="user">
+                        <MentionUserMessage
+                          text={message.content}
+                          agents={mentionAgents}
+                          files={mentionFiles}
+                          hosts={hosts}
+                          notes={notes}
+                        />
+                      </div>
                     : shouldRenderAssistantAsPlainText({ hideMarkdown })
                       ? (
                           <div
@@ -934,6 +1026,10 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                         )
                 )}
 
+                {!isUser && message.content && (
+                  <LocalArtifactCards content={message.content} isStreaming={!!isThisStreaming} />
+                )}
+
                 {/* Pending tool calls from the *last* assistant message are rendered
                     after all tool-result messages (see below) for chronological order.
                     Unresolved tool calls from earlier or cancelled messages are shown
@@ -948,7 +1044,7 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
                     0,
                   );
                   return (
-                    <ToolCallGroup count={approvalCardCount} defaultExpanded={false}>
+                    <ToolCallGroup count={approvalCardCount} defaultExpanded={opts?.expandedToolDetails ?? false}>
                       {unresolvedTcs.flatMap((toolCall) => renderPendingToolCallCards(toolCall, {
                         historical: true,
                       }))}
@@ -1005,7 +1101,27 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
               {isUser && <UserChatAvatar t={t} />}
             </div>
           );
-        })}
+          };
+          // 2026-12-28：连续中间过程合并为一个总折叠组（默认收起），正文/错误/用户消息留在外部。
+          const processBlocks = buildProcessRenderBlocks(
+            displayedMessages,
+            isStreaming ? lastAssistantMessage?.id : undefined,
+          );
+          return processBlocks.map((block) => {
+            if (block.kind === 'single') {
+              return renderSingleMessage(block.messages[0], block.indices[0]);
+            }
+            return (
+              <ProcessStepsGroup
+                key={`process-steps-${block.indices[0]}`}
+                toolCount={block.toolCount}
+                stepCount={block.messages.length}
+              >
+                {block.messages.map((m, k) => renderSingleMessage(m, block.indices[k], { expandedToolDetails: true }))}
+              </ProcessStepsGroup>
+            );
+          });
+        })()}
 
         {/* Pending tool calls from the last assistant message — rendered here
             (after all tool-result messages) so they appear at the bottom. */}
@@ -1208,6 +1324,45 @@ const ChatMessageList: React.FC<ChatMessageListProps> = ({
         )}
       </DialogContent>
     </Dialog>
+
+    {/* 消息右键菜单：添加到对话 / 引用 */}
+    {msgContextMenu && typeof document !== 'undefined' && createPortal(
+      <div
+        className="fixed z-[1200] min-w-[180px] overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-xl"
+        style={{ left: msgContextMenu.x, top: msgContextMenu.y }}
+        data-chat-message-context-menu="true"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        {/* 2026-12-28 用户指定：只保留一个「引用」入口，默认引用选中部分（无选中则引用整条）。 */}
+        <button
+          type="button"
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-primary/10 hover:text-primary"
+          data-chat-context-quote="true"
+          onClick={() => {
+            const text = msgContextMenu.selectedText || msgContextMenu.fullText;
+            setMsgContextMenu(null);
+            window.getSelection()?.removeAllRanges();
+            onQuoteMessage?.(text);
+          }}
+        >
+          <MessageSquarePlus size={14} className="shrink-0 text-primary" />
+          <span>{t('ai.chat.msgQuote')}</span>
+        </button>
+        <button
+          type="button"
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-muted"
+          onClick={() => {
+            const text = msgContextMenu.selectedText || msgContextMenu.fullText;
+            setMsgContextMenu(null);
+            void navigator.clipboard?.writeText(text);
+          }}
+        >
+          <Copy size={14} className="shrink-0 text-muted-foreground" />
+          <span>{t('ai.chat.msgCopy')}</span>
+        </button>
+      </div>,
+      document.body,
+    )}
     </>
   );
 
@@ -1241,6 +1396,8 @@ function areMessagesEqual(prev: ChatMessageListProps, next: ChatMessageListProps
   if (prev.notes !== next.notes) return false;
   if (prev.hosts !== next.hosts) return false;
   if (prev.snippets !== next.snippets) return false;
+  if (prev.mentionAgents !== next.mentionAgents) return false;
+  if (prev.mentionFiles !== next.mentionFiles) return false;
   if (prev.onOpenVaultNote !== next.onOpenVaultNote) return false;
   if (prev.onOpenVaultHost !== next.onOpenVaultHost) return false;
   if (prev.onOpenVaultSnippet !== next.onOpenVaultSnippet) return false;

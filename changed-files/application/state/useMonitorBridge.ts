@@ -17,6 +17,7 @@
 import { useEffect, useRef } from 'react';
 import type { AISession } from '../../infrastructure/ai/types';
 import { getNetcattyBridge } from '../../infrastructure/ai/aiChatStreamingSupport';
+import { getAgentRuntime } from '../../infrastructure/ai/harness/globalAgentRuntime';
 import { getAIMonitorCoordinator } from './aiMonitorSendCoordinator';
 import { getSessionSnapshot } from './sessionSnapshotStore';
 
@@ -155,7 +156,15 @@ export function sanitizeMonitorSessions(
       executionStatus: msg.executionStatus,
       timestamp: msg.timestamp,
       model: msg.model,
-      toolCalls: msg.toolCalls?.map((tc) => ({ name: tc.name })),
+      toolCalls: msg.toolCalls?.map((tc) => ({ id: tc.id, name: tc.name })),
+      // Tool messages carry content:'' and real output in toolResults — include it
+      // (truncated) so phone monitoring can group & show summaries instead of "(空)" bubbles.
+      toolResults: msg.toolResults?.map((tr) => ({
+        toolCallId: tr.toolCallId,
+        toolName: tr.toolName,
+        isError: Boolean(tr.isError),
+        content: (tr.content || '').slice(0, 1200),
+      })),
     })),
   }));
 }
@@ -275,6 +284,31 @@ export function useMonitorBridge({
 
     const offSend = bridge.monitorOnSend?.((payload) => deliver(payload));
     const offStop = bridge.monitorOnStop?.((payload) => stopRef.current(payload.sessionId));
+    // Phone "插队" native steer: handled globally by chatSessionId in the shared
+    // AgentRuntime. Multiple AIChatSidePanel instances listen on this broadcast,
+    // so claim by steer request id to execute at most once.
+    const offSteer = bridge.monitorOnSteer?.((payload) => {
+      if (!payload || !payload.id || !payload.sessionId || !payload.text) return;
+      const claimKey = `steer:${payload.id}`;
+      if (claimedCommandIds.has(claimKey)) return;
+      claimedCommandIds.add(claimKey);
+      void (async () => {
+        let result: { status: string; message?: string };
+        try {
+          result = await getAgentRuntime().steerTurn({
+            chatSessionId: payload.sessionId!,
+            userMessageId: `m-steer-${payload.clientId || payload.id}`,
+            userText: payload.text!,
+            prompt: payload.text!,
+            attachments: [],
+            attachedImages: [],
+          });
+        } catch (err) {
+          result = { status: 'failed', message: err instanceof Error ? err.message : String(err) };
+        }
+        try { bridge.monitorSteerResult?.({ id: payload.id, result }); } catch { /* best effort */ }
+      })();
+    });
 
     // Commands sent while no AI panel was mounted are still on disk. Give the
     // panel a moment to hydrate its session store before dispatching them.
@@ -289,6 +323,7 @@ export function useMonitorBridge({
     return () => {
       offSend?.();
       offStop?.();
+      offSteer?.();
       remoteCommandDeliverers.delete(deliverer);
       if (drainTimer) clearTimeout(drainTimer);
     };

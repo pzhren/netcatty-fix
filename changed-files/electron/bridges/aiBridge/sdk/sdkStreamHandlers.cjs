@@ -580,6 +580,11 @@ function registerSdkStreamHandlers(ctx) {
           model, existingSessionId, toolIntegrationMode,
           defaultTargetSession, userSkillsContext, agentEnv: requestedAgentEnv, agentCommand,
           codexRuntime: requestedCodexRuntime, permissionMode,
+          // Pure-classification turns (semantic mode router): no MCP surface,
+          // no Netcatty terminal-operations system context. Under observer
+          // mode a tool-oriented prompt makes the model try denied tools and
+          // end with no final text — see semanticModeRouter.ts.
+          noTools,
           // SDK 0.3.258 advanced options (passed from renderer via sdkAgentAdapter)
           effort, maxTurns, maxBudgetUsd, fallbackModel,
           sandbox, agents, outputFormat, enableFileCheckpointing,
@@ -619,11 +624,15 @@ function registerSdkStreamHandlers(ctx) {
           setToolIntegrationMode(effectiveMode);
 
           // Push terminal session metadata + build injected MCP (mcp mode only).
-          const injectedMcpServers = await buildInjectedMcpServers({
-            mcpServerBridge,
-            chatSessionId,
-            toolIntegrationMode: effectiveMode,
-          });
+          // noTools: skip the MCP host entirely — a pure JSON-classification
+          // turn must not see Netcatty tools or the terminal-operations prompt.
+          const injectedMcpServers = noTools === true
+            ? []
+            : await buildInjectedMcpServers({
+              mcpServerBridge,
+              chatSessionId,
+              toolIntegrationMode: effectiveMode,
+            });
 
           // NETCATTY_CLAUDE_SETTINGS is a netcatty marker carrying the claude SDK
           // `settings` option (a settings.json path / inline JSON), NOT a real env
@@ -828,12 +837,14 @@ function registerSdkStreamHandlers(ctx) {
                 .filter(Boolean),
             })
             : undefined;
-          const promptPlacement = resolveSdkPromptPlacement({
-            backendKey,
-            turnPrompt,
-            contextualPrompt,
-            systemContext,
-          });
+          const promptPlacement = noTools === true
+            ? { prompt: turnPrompt, systemPrompt: undefined }
+            : resolveSdkPromptPlacement({
+              backendKey,
+              turnPrompt,
+              contextualPrompt,
+              systemContext,
+            });
           const commonTurnContext = {
             requestId,
             chatSessionId,

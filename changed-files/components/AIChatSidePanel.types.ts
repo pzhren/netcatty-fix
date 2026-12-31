@@ -122,6 +122,13 @@ export interface AIChatSidePanelProps {
 
   // Vault artifact navigation (from AI chat tool results)
   notes?: VaultNote[];
+  /** Workspace folder for the @file mention picker (workbench surfaces only). */
+  workspaceFolder?: { rootPath: string; isRemote: boolean; sessionId?: string };
+  /** Workspace files currently offered in the @file mention picker. */
+  workspaceFilesForMention?: Array<{ token: string; path: string }>;
+  /** Callback when the user picks a workspace file from the @ mention menu. */
+  onMentionWorkspaceFile?: (file: { token: string; path: string }) => void;
+  /** Attach the file inline AND as a first-class attachment (chat mode). */
   hosts?: Host[];
   snippets?: Snippet[];
   onOpenVaultNote?: (noteId: string) => void;

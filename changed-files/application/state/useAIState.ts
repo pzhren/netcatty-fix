@@ -180,6 +180,20 @@ export function useAIState() {
     localStorageAdapter.readString(STORAGE_KEY_AI_ACTIVE_MODEL) ?? ''
   );
 
+  // Keep main-process provider configs (API-key injection + host fetch allowlist)
+  // synced regardless of whether the legacy AI sidebar is visible. Previously
+  // aiSyncProviders only ran inside AIChatSidePanel when isVisible=true, so
+  // workbench chat turns had empty allowlists and failed with
+  // "URL host is not in the allowed list" (status 0).
+  useEffect(() => {
+    const bridge = (window as unknown as {
+      netcatty?: { aiSyncProviders?: (list: ProviderConfig[]) => Promise<unknown> };
+    }).netcatty;
+    if (typeof bridge?.aiSyncProviders === 'function' && providers.length > 0) {
+      void bridge.aiSyncProviders(providers).catch(() => {});
+    }
+  }, [providers]);
+
   // ── Permission Model ──
   const [globalPermissionMode, setGlobalPermissionModeRaw] = useState<AIPermissionMode>(() => {
     const stored = localStorageAdapter.readString(STORAGE_KEY_AI_PERMISSION_MODE);
@@ -1066,33 +1080,48 @@ export function useAIState() {
   }, [debouncedPersistSessions]);
 
   const updateLastMessage = useCallback((sessionId: string, updater: (msg: ChatMessage) => ChatMessage) => {
-    setSessionsRaw(prev => {
-      const next = prev.map(s => {
-        if (s.id !== sessionId || s.messages.length === 0) return s;
-        const msgs = [...s.messages];
-        msgs[msgs.length - 1] = updater(msgs[msgs.length - 1]);
-        return { ...s, messages: msgs, updatedAt: Date.now() };
-      });
-      setLatestAISessionsSnapshot(next);
-      debouncedPersistSessions();
-      return next;
+    // Update from the shared truth snapshot, not a deferred React state updater.
+    // The workbench and side panel each own a useAIState() instance; a stale
+    // instance can otherwise commit an empty placeholder over the streamed reply
+    // when both snapshots have the same message count.
+    const prev = latestAISessionsSnapshot ?? sessionsRef.current ?? [];
+    let changed = false;
+    const next = prev.map(s => {
+      if (s.id !== sessionId || s.messages.length === 0) return s;
+      const msgs = [...s.messages];
+      msgs[msgs.length - 1] = updater(msgs[msgs.length - 1]);
+      changed = true;
+      return { ...s, messages: msgs, updatedAt: Date.now() };
     });
+    if (!changed) return;
+    sessionsRef.current = next;
+    setSessionsRaw(next);
+    setLatestAISessionsSnapshot(next);
+    emitAIStateChanged(STORAGE_KEY_AI_SESSIONS);
+    debouncedPersistSessions();
   }, [debouncedPersistSessions]);
 
   const updateMessageById = useCallback((sessionId: string, messageId: string, updater: (msg: ChatMessage) => ChatMessage) => {
-    setSessionsRaw(prev => {
-      const next = prev.map(s => {
-        if (s.id !== sessionId) return s;
-        const idx = s.messages.findIndex(m => m.id === messageId);
-        if (idx === -1) return s;
-        const msgs = [...s.messages];
-        msgs[idx] = updater(msgs[idx]);
-        return { ...s, messages: msgs, updatedAt: Date.now() };
-      });
-      setLatestAISessionsSnapshot(next);
-      debouncedPersistSessions();
-      return next;
+    // Streaming drivers call this for every text delta. Resolve against the
+    // latest shared snapshot so two mounted AIStateProviders cannot race a stale
+    // `content: ''` placeholder back over the response.
+    const prev = latestAISessionsSnapshot ?? sessionsRef.current ?? [];
+    let changed = false;
+    const next = prev.map(s => {
+      if (s.id !== sessionId) return s;
+      const idx = s.messages.findIndex(m => m.id === messageId);
+      if (idx === -1) return s;
+      const msgs = [...s.messages];
+      msgs[idx] = updater(msgs[idx]);
+      changed = true;
+      return { ...s, messages: msgs, updatedAt: Date.now() };
     });
+    if (!changed) return;
+    sessionsRef.current = next;
+    setSessionsRaw(next);
+    setLatestAISessionsSnapshot(next);
+    emitAIStateChanged(STORAGE_KEY_AI_SESSIONS);
+    debouncedPersistSessions();
   }, [debouncedPersistSessions]);
 
   /**

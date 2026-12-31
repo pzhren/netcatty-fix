@@ -471,8 +471,9 @@ let latestAIDraftUploadGenerationByScopeSnapshot: Record<string, number> = {};
  *
  * Rule: a session's message list may only grow through this setter. If the
  * incoming copy has fewer messages than what is already stored, keep the longer
- * one. Removing a session entirely (delete) is still allowed, and so is any
- * field-only update (title, updatedAt, ...) — only message loss is rejected.
+ * one. For matching message ids, preserve streamed content when the incoming
+ * content is only an older prefix. Removing a session entirely (delete) is
+ * still allowed, as are edits that replace text with a different value.
  */
 function guardAgainstMessageLoss(
   incoming: AISession[],
@@ -486,11 +487,29 @@ function guardAgainstMessageLoss(
   let changed = false;
   const next = incoming.map((session) => {
     const existing = currentById.get(session.id);
-    if (existing && existing.messages.length > session.messages.length) {
+    if (!existing) return session;
+    if (existing.messages.length > session.messages.length) {
       changed = true;
       return existing;
     }
-    return session;
+
+    // Streaming updates change message content without changing the message
+    // count. A stale second useAIState() instance can therefore publish the
+    // same assistant placeholder (`content: ''`) after another instance has
+    // already stored the completed response. Keep the newer content when the
+    // incoming text is only an older prefix of the current text.
+    const existingByMessageId = new Map(existing.messages.map((message) => [message.id, message]));
+    let messagesChanged = false;
+    const messages = session.messages.map((message) => {
+      const currentMessage = existingByMessageId.get(message.id);
+      if (!currentMessage || currentMessage.content.length <= message.content.length) return message;
+      if (!currentMessage.content.startsWith(message.content)) return message;
+      messagesChanged = true;
+      return { ...message, content: currentMessage.content };
+    });
+    if (!messagesChanged) return session;
+    changed = true;
+    return { ...session, messages };
   });
 
   return changed ? next : incoming;

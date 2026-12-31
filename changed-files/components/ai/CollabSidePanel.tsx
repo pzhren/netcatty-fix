@@ -15,6 +15,8 @@ import { useDynamicAgentModelsVersion } from '../../infrastructure/ai/externalMo
 import type { AITerminalSessionInfo } from '../../domain/buildAITerminalSessionInfo';
 import type { AIPermissionMode } from '../../infrastructure/ai/types';
 import { AgentModelOverrides } from './AgentModelOverrides';
+import { modelDisplayLabel } from './modelPickerOptions';
+import { composeAgentModelSelection, readAgentEffort } from '../../infrastructure/ai/agentEffortPrefs';
 import { AgentIdIconBadge } from './AgentIconBadge';
 import { canJoinSquad } from './agentSendEligibility';
 import { useAgentDetection } from '../../application/state/agentDetectionStore';
@@ -31,6 +33,7 @@ import {
 } from '../../infrastructure/ai/hostCollab';
 import type { HostCollabConfig } from '../../infrastructure/ai/hostCollab';
 import { readGlobalAgentModels, subscribeGlobalAgentModels } from '../../infrastructure/ai/globalAgentModels';
+import { parseAgentMention } from '../../application/ai/taskRouter';
 import { cn } from '../../lib/utils';
 import { toast } from '../ui/toast';
 
@@ -118,13 +121,25 @@ export const CollabSidePanel: React.FC<CollabSidePanelProps> = ({
   const hostValid = !!config.hostAgentId && enabledAgents.some((a) => a.id === config.hostAgentId);
   const hostAgent = enabledAgents.find((a) => a.id === config.hostAgentId) || null;
   const dynamicModelsVersion = useDynamicAgentModelsVersion();
+  // @agent mention inside the collab composer (2026-12-22): same short labels
+  // as the workbench / chat composer (@codex / @claude / @DeepSeek …).
+  // `catty` is included only so it can be caught explicitly: collab execution
+  // drives external CLIs, so @Catty gets a clear hint instead of being sent
+  // literally to an external host.
+  const mentionAgents = useMemo(
+    () => [
+      { id: 'catty', name: t('ai.defaultAgent.catty') },
+      ...enabledAgents.map((agent) => ({ id: agent.id, name: agent.name || agent.id })),
+    ],
+    [enabledAgents, t],
+  );
   // 主持模型只读展示：跟随该 Agent 的全局模型配置（2026-12-09 用户要求）。
   const hostModelLabel = useMemo(() => {
     if (!hostAgent) return '';
     const presets = getAgentModelPresets(hostAgent.command, hostAgent.sdkBackend);
     const current = readGlobalAgentModels()[hostAgent.id] || '';
     if (!current) return t('collab.console.hostModelDefault');
-    return presets.find((preset) => preset.id === current)?.name || current;
+    return modelDisplayLabel(current, presets);
   }, [hostAgent, dynamicModelsVersion, t]);
   const executorsValid = config.executorAgentIds.filter((id) => displayAgents.some((a) => a.id === id));
   const autoSquad = config.autoSquad === true;
@@ -152,11 +167,45 @@ export const CollabSidePanel: React.FC<CollabSidePanelProps> = ({
   }, []);
 
   const startRun = useCallback(async (overrideText?: string, overrideConfig?: HostCollabConfig) => {
-    const trimmed = (overrideText ?? task).trim();
-    if (!trimmed || progress) return;
+    const rawText = (overrideText ?? task).trim();
+    if (!rawText || progress) return;
+    // @agent mention (2026-12-22): "@codex 做一份…" designates the host for
+    // this run, strips the token from the task text, and keeps the chosen
+    // agent in the executor pool (auto squad off so that host actually leads).
+    const mention = parseAgentMention(rawText, mentionAgents);
+    const mentionAgentId = mention?.agentId;
+    if (mentionAgentId === 'catty') {
+      toast.error(t('collab.console.cattyNotExecutor'));
+      return;
+    }
+    const trimmed = mention ? mention.cleanedText : rawText;
+    if (!trimmed) return;
+    if (mention && overrideText === undefined) setTask(trimmed);
     // Smart-mode confirmation hands over the exact approved squad; reading it
     // from a closure could race the React state update in the same tick.
-    const active = overrideConfig ?? config;
+    const base = overrideConfig ?? config;
+    const active: HostCollabConfig = mentionAgentId
+      ? {
+          ...base,
+          hostAgentId: mentionAgentId,
+          executorAgentIds: base.executorAgentIds.includes(mentionAgentId)
+            ? base.executorAgentIds
+            : [mentionAgentId, ...base.executorAgentIds],
+          autoSquad: false,
+        }
+      : base;
+    // Reflect the @agent host switch in the persisted config so the header
+    // summary and config chips match the run that is actually starting.
+    if (mentionAgentId) {
+      const unchanged = config.hostAgentId === active.hostAgentId
+        && config.autoSquad === active.autoSquad
+        && config.executorAgentIds.length === active.executorAgentIds.length
+        && config.executorAgentIds.every((id, index) => id === active.executorAgentIds[index]);
+      if (!unchanged) {
+        writeHostCollabConfig(active);
+        setConfig(active);
+      }
+    }
     const activeAutoSquad = active.autoSquad === true;
     const hostAgent = enabledAgents.find((a) => a.id === active.hostAgentId);
     if (!hostAgent) return;
@@ -183,10 +232,20 @@ export const CollabSidePanel: React.FC<CollabSidePanelProps> = ({
       const isExec = systemPrompt.includes('任务执行 Agent');
       // 2026-12-09（用户）：主持模型不再单独配置，跟随该 Agent 在「Agent+模型」
       // 行/底栏里的那一份全局配置；executorModels 仅作历史数据的兜底。
+      const runEffort = readAgentEffort(agent?.id || agentId);
       const modelId = active.executorModels?.[agentId] || undefined;
+      const composedModelId = modelId
+        ? composeAgentModelSelection({
+          modelId,
+          effort: runEffort,
+          presets: agent
+            ? getAgentModelPresets(agent.command, agent.sdkBackend)
+            : [],
+        })
+        : undefined;
       return runSupervisorBrainViaSdkAgent(
         agent,
-        modelId as unknown as string,
+        composedModelId as unknown as string,
         systemPrompt,
         userPrompt,
         undefined,
@@ -236,7 +295,7 @@ export const CollabSidePanel: React.FC<CollabSidePanelProps> = ({
       }));
     } catch { /* ignore */ }
     setTimeout(() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' }), 60);
-  }, [task, progress, enabledAgents, config, terminalSessions, permissionMode, t]);
+  }, [task, progress, enabledAgents, config, mentionAgents, terminalSessions, permissionMode, t]);
   const startRunRef = useRef<typeof startRun | null>(null);
   startRunRef.current = startRun;
 

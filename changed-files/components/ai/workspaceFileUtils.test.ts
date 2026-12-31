@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildWorkspaceContextText,
+  buildWorkspaceContextTextWithContents,
   filterWorkspaceEntries,
   isWorkspaceDirectory,
   joinWorkspacePath,
@@ -9,6 +10,7 @@ import {
   relativeWorkspacePath,
   selectAllWorkspaceFiles,
   sortWorkspaceEntries,
+  splitWorkspaceContextText,
   toggleWorkspaceFile,
   type WorkspaceDirEntry,
 } from './workspaceFileUtils.ts';
@@ -76,4 +78,32 @@ test('buildWorkspaceContextText appends a deduplicated context block only when n
 test('buildWorkspaceContextText is idempotent on text with no attachments', () => {
   const text = 'explain the repo';
   assert.equal(buildWorkspaceContextText(text, []), text);
+});
+
+test('buildWorkspaceContextTextWithContents embeds file bodies with bounds markers', () => {
+  const out = buildWorkspaceContextTextWithContents('总结 @多智能体协作方案.md', [
+    { path: 'docs/plan.md', content: '第一行\n第二行' },
+    { path: 'docs/plan.md', content: 'duplicate ignored' },
+    { path: 'empty.txt' },
+    { path: 'big.log', content: 'cut', truncated: true },
+  ], '上下文文件');
+  assert.equal(out,
+    '总结 @多智能体协作方案.md\n\n📎 上下文文件\n'
+    + '- docs/plan.md\n<<<FILE docs/plan.md>>>\n第一行\n第二行\n<<<END FILE docs/plan.md>>>\n'
+    + '- empty.txt\n'
+    + '- big.log\n<<<FILE big.log (truncated)>>>\ncut\n<<<END FILE big.log>>>');
+  assert.equal(buildWorkspaceContextTextWithContents('only text', [], '上下文文件'), 'only text');
+  assert.equal(buildWorkspaceContextTextWithContents('', [{ path: 'a.md', content: 'x' }]), '');
+});
+
+test('splitWorkspaceContextText separates the task from the embedded context block', () => {
+  const payload = buildWorkspaceContextTextWithContents('看下这个文件 @codex', [
+    { path: 'a.md', content: '正文里也有 @claude 这个词' },
+  ], '上下文文件');
+  const split = splitWorkspaceContextText(payload);
+  assert.equal(split.task, '看下这个文件 @codex');
+  assert.ok(split.context.startsWith('\n\n📎 上下文文件\n'));
+  assert.ok(split.context.includes('正文里也有 @claude 这个词'));
+  // Plain text without attachments round-trips untouched (whitespace trimmed).
+  assert.deepEqual(splitWorkspaceContextText('  plain task  '), { task: 'plain task', context: '' });
 });

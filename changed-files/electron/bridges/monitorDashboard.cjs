@@ -1,5 +1,13 @@
 "use strict";
 
+const {
+  shortToolName,
+  formatElapsed,
+  buildToolsGroupSummary,
+  computeTurnProgress,
+  buildProgressView,
+} = require("./monitorTurnProgress.cjs");
+
 /**
  * monitorDashboard — the HTML page served by monitorServerBridge.
  *
@@ -31,6 +39,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
+<meta name="monitor-https-port" content="__MONITOR_HTTPS_PORT__">
 <title>Netcatty 监控</title>
 <style>
   :root {
@@ -103,6 +112,27 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
   .errtxt { color: var(--red); font-size: 12px; }
   .tools { margin-top: 6px; font-size: 11px; color: var(--muted); }
   .tools summary { cursor: pointer; }
+  .tools-group { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px 11px; margin: 6px 0 10px; font-size: 12px; color: var(--text); }
+  .tools-group summary { color: var(--muted); font-size: 12px; }
+  .tools-group .tool-item { margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 6px; }
+  .tools-group .tool-name { font-weight: 600; font-size: 12px; }
+  .tools-group .tool-err { color: var(--red); font-weight: 400; margin-left: 6px; }
+  .tools-group pre.tool-out { white-space: pre-wrap; word-break: break-word; max-height: 150px; overflow: auto; background: #12151c; color: #cbd5e1; padding: 6px 8px; border-radius: 6px; margin: 4px 0 2px; font-size: 11px; }
+  .tools-group .tool-none { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .progress-box { padding: 7px 12px; background: var(--panel); border-top: 1px solid var(--border); font-size: 12px; color: var(--text); flex-shrink: 0; line-height: 1.45; }
+  .progress-main { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+  .progress-dot { width: 7px; height: 7px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 3px rgba(34,197,94,.18); flex-shrink: 0; }
+  .progress-sub { color: var(--amber); font-size: 11px; margin-top: 2px; }
+  .run-actions { display: none; gap: 8px; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--border); flex-shrink: 0; }
+  .run-actions button { flex: 1; border: 1px solid var(--border); border-radius: 10px; padding: 9px 6px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; }
+  .run-actions button:disabled { opacity: .5; cursor: default; }
+  .run-actions .ra-stop { background: var(--panel2); color: var(--red); }
+  .run-actions .ra-queue { background: var(--panel2); color: var(--text); }
+  .run-actions .ra-steer { background: #d97706; color: #fff; border-color: #d97706; }
+  .queue-bar { display: none; padding: 6px 12px 0; background: var(--panel); border-top: 1px solid var(--border); font-size: 12px; flex-shrink: 0; }
+  .queue-item { display: flex; align-items: center; gap: 6px; background: var(--panel2); border: 1px dashed var(--border); border-radius: 8px; padding: 5px 8px; margin-bottom: 4px; color: var(--text); }
+  .queue-item .qtext { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .queue-item button { border: none; background: transparent; color: var(--accent); font-size: 14px; padding: 2px 8px; cursor: pointer; }
   .streaming-note { color: var(--amber); font-size: 12px; padding: 2px 14px 6px; }
   .cursor { display: inline-block; width: 7px; height: 14px; background: var(--accent); animation: blink 1s infinite; vertical-align: text-bottom; border-radius: 2px; }
   @keyframes blink { 50% { opacity: 0; } }
@@ -116,7 +146,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
   }
   #composer textarea {
     flex: 1; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 10px; padding: 8px 10px; font: inherit; resize: none; height: 40px; max-height: 120px; outline: none;
+    border-radius: 10px; padding: 8px 10px; font-family: inherit; font-size: 16px; line-height: 1.4; resize: none; height: 40px; max-height: 120px; outline: none;
   }
   #composer button {
     background: var(--accent); color: #fff; border: none; border-radius: 10px;
@@ -171,8 +201,17 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
   <div id="detailPane">
     <div id="msgs" style="flex:1; overflow-y:auto; -webkit-overflow-scrolling:touch;"></div>
 
+    <div id="runProgress" class="progress-box" style="display:none"></div>
+    <div id="queueBar" class="queue-bar"></div>
+    <div id="runActions" class="run-actions">
+      <button type="button" id="runStopBtn" class="ra-stop">⏹ 停止</button>
+      <button type="button" id="runQueueBtn" class="ra-queue" title="加入排队，本轮结束后自动发送">⏳ 排队</button>
+      <button type="button" id="runSteerBtn" class="ra-steer" title="立即插入新指令（不支持直接注入时自动打断旧任务并立即发送）">⚡ 插队</button>
+    </div>
+    <div id="voiceBar" style="display:none;padding:8px 12px;font-size:12px;color:var(--amber);background:var(--panel);border-top:1px solid var(--border);line-height:1.45"></div>
     <div id="composer">
       <textarea id="input" placeholder="输入指令发给该会话…"></textarea>
+      <button id="micBtn" type="button" title="语音输入" style="background:var(--panel2);color:var(--text);border:1px solid var(--border);padding:0 12px;font-size:17px">🎤</button>
       <button id="stopBtn" class="stop" title="停止流式">停止</button>
       <button id="sendBtn">发送</button>
     </div>
@@ -181,6 +220,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
 <div id="settings">
   <div class="sheet">
     <h2>监控设置</h2>
+    <label style="display:flex;align-items:center;gap:6px;color:var(--text);font-size:13px"><input type="checkbox" id="cfgVoiceAutoSend" style="width:auto;margin:0"> 语音识别后直接自动发送（默认关闭：先填入输入框，手动点发送）</label>
     <label>服务端口</label>
     <input type="number" id="cfgPort">
     <div class="urlbox" id="cfgUrls"></div>
@@ -201,9 +241,10 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
 </div>
 <div id="toast"></div>
 <script>
+  /*__TURN_PROGRESS_HELPERS__*/
 (function () {
   'use strict';
-  var BUILD = 'v5';
+  var BUILD = 'v9';
   // Replaced by the server with the current snapshot JSON. Keeping the literal
   // null here means the page still parses when served straight from source.
   var BOOTSTRAP = /*__MONITOR_BOOTSTRAP__*/null;
@@ -225,7 +266,8 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     selectedId: null, timer: null, sending: false,
     polls: 0, lastStatus: 0, lastError: '', lastSavedAt: BOOTSTRAP ? BOOTSTRAP.savedAt || null : null,
     bootCount: BOOTSTRAP ? bootSessions.length : -1, sseState: '未连接',
-    polling: false, lastSseErrorAt: 0, lastSyncFailed: false, pendingSends: 0
+    polling: false, lastSseErrorAt: 0, lastSyncFailed: false, pendingSends: 0,
+    artifacts: (BOOTSTRAP && BOOTSTRAP.artifacts) ? BOOTSTRAP.artifacts : {}
   };
   var live = {};      // chatSessionId -> in-flight turn buffer (streaming deltas)
   var sse = null;     // EventSource
@@ -266,6 +308,8 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
         live = {};
         state.sessions = data.sessions || [];
         state.streamingIds = data.streamingIds || [];
+        if (data.artifacts) state.artifacts = data.artifacts;
+        flushQueues();
         state.lastSavedAt = data.savedAt || null;
         state.lastStatus = 200;
         state.lastError = '';
@@ -314,17 +358,70 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
   function esc(s) {
     return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
+  function artTokenUrl(rel) {
+    return rel + (rel.indexOf('?') === -1 ? '?' : '&') + 'token=' + encodeURIComponent(token);
+  }
+  function lookupArtifact(cleanU) {
+    var map = state.artifacts || {};
+    var k = cleanU.replace(/^http:\\/\\/localhost:/i, 'http://127.0.0.1:');
+    return map[cleanU] || map[k] || map[k + '/'] || map[k.replace(/\\/$/, '')] || null;
+  }
+  function loopbackHref(cleanU) {
+    var entry = lookupArtifact(cleanU);
+    if (entry && (entry.htmlRel || entry.imageRel)) return artTokenUrl(entry.htmlRel || entry.imageRel);
+    return '/api/loopback?u=' + encodeURIComponent(cleanU) + '&token=' + encodeURIComponent(token);
+  }
+  function artifactCardsHtml(content) {
+    var map = state.artifacts || {};
+    var re = /https?:\\/\\/(?:127\\.0\\.0\\.1|localhost):\\d{1,5}\\/[^\\s<>"'\\]\\)]+/g;
+    var seen = {};
+    var urls = [];
+    var m;
+    while ((m = re.exec(content || '')) !== null) {
+      var u = m[0].replace(/[，。；、,;]+$/, '');
+      if (!seen[u]) { seen[u] = true; urls.push(u); }
+      if (urls.length >= 4) break;
+    }
+    var html = '';
+    for (var i = 0; i < urls.length; i++) {
+      var e = lookupArtifact(urls[i]);
+      if (!e) continue;
+      if (e.imageRel) {
+        html += '<a href="' + artTokenUrl(e.htmlRel || e.imageRel) + '" target="_blank" rel="noopener" style="display:block;text-decoration:none">'
+          + '<img src="' + artTokenUrl(e.imageRel) + '" alt="生成图片" loading="lazy" style="width:100%;max-width:100%;background:#fff;border-radius:8px;border:1px solid var(--border);margin-top:8px;display:block">'
+          + '</a><div style="font-size:11px;color:var(--muted);margin-top:4px">已内嵌显示（点图可看原图/完整页，本地缓存不怕链接失效）</div>';
+      } else if (e.htmlRel) {
+        html += '<div style="margin-top:8px"><iframe src="' + artTokenUrl(e.htmlRel) + '" sandbox="allow-scripts" style="width:100%;height:320px;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>'
+          + '<div style="font-size:11px;color:var(--muted);margin-top:4px"><a href="' + artTokenUrl(e.htmlRel) + '" target="_blank" rel="noopener">在新页面打开完整交互页 ↗</a></div></div>';
+      }
+    }
+    return html;
+  }
   function md(src) {
     var text = esc(src);
-    var parts = text.split(/\`\`\`/);
+    var parts = text.split(/\\\`\\\`\\\`/);
     var out = '';
     for (var i = 0; i < parts.length; i++) {
       if (i % 2 === 1) { out += '<pre><code>' + parts[i].replace(/^\\w*\\n/, '') + '</code></pre>'; continue; }
       var seg = parts[i];
-      seg = seg.replace(/\`([^\`\\n]+)\`/g, '<code>$1</code>');
+      var stashed = [];
+      seg = seg.replace(/!\\[([^\\]\\n]*)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, function(_m, alt, u) {
+        var idx = stashed.length;
+        stashed.push('<img src="' + u + '" alt="' + alt + '" style="max-width:100%;height:auto;border-radius:8px;display:block;margin:6px 0" loading="lazy">');
+        return '§STASH' + idx + '§';
+      });
+      seg = seg.replace(/\\\`([^\\\`\\n]+)\\\`/g, '<code>$1</code>');
       seg = seg.replace(/\\*\\*([^*\\n]+)\\*\\*/g, '<b>$1</b>');
-      seg = seg.replace(/(https?:\\/\\/[^\\s<]+)/g, '<a href="$1" target="_blank">$1</a>');
+      seg = seg.replace(/(https?:\\/\\/[^\\s<]+)/g, function(u) {
+        var clean = u.replace(/[。，,；;]+$/, '');
+        var tail = u.slice(clean.length);
+        if (/^https?:\\/\\/(?:127\\.0\\.0\\.1|localhost):/i.test(clean)) {
+          return '<a href="' + loopbackHref(clean) + '" target="_blank" rel="noopener">' + clean + '</a>' + tail;
+        }
+        return '<a href="' + u + '" target="_blank" rel="noopener">' + u + '</a>';
+      });
       seg = seg.replace(/^#### (.*)$/gm, '<b>$1</b>').replace(/^### (.*)$/gm, '<b>$1</b>').replace(/^## (.*)$/gm, '<b>$1</b>').replace(/^# (.*)$/gm, '<b>$1</b>');
+      seg = seg.replace(/§STASH(\\d+)§/g, function(_m, n) { return stashed[Number(n)] || ''; });
       out += seg.replace(/\\n/g, '<br>');
     }
     return out;
@@ -391,6 +488,66 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     if (refresh) refresh.addEventListener('click', function () { poll(); if (!sse) startSse(); });
   }
 
+  function buildDisplayItems(msgs, hideTrailing) {
+    var items = [];
+    var groupMap = null;
+    var groupOrder = null;
+    var groupTs = 0;
+    function ensureGroup() {
+      if (!groupOrder) { groupMap = {}; groupOrder = []; groupTs = 0; }
+    }
+    function addCall(id, name, out, isError, ts) {
+      ensureGroup();
+      var key = id || ('auto-' + groupOrder.length);
+      if (!groupMap[key]) {
+        groupMap[key] = { id: key, name: name || 'tool', out: '', isError: false };
+        groupOrder.push(key);
+      }
+      var entry = groupMap[key];
+      if (name && (entry.name === 'tool' || !entry.name)) entry.name = name;
+      if (out) entry.out = out;
+      if (isError) entry.isError = true;
+      if (ts && !groupTs) groupTs = ts;
+    }
+    function flushGroup() {
+      if (!groupOrder || !groupOrder.length) { groupMap = null; groupOrder = null; return; }
+      var calls = [];
+      for (var k = 0; k < groupOrder.length; k++) calls.push(groupMap[groupOrder[k]]);
+      items.push({ type: 'tools', calls: calls, timestamp: groupTs });
+      groupMap = null; groupOrder = null; groupTs = 0;
+    }
+    for (var j = 0; j < (msgs || []).length; j++) {
+      if (hideTrailing && j === msgs.length - 1) continue;
+      var m = msgs[j] || {};
+      if (m.role === 'tool') {
+        var trs = m.toolResults || [];
+        if (trs.length) {
+          for (var t = 0; t < trs.length; t++) addCall(trs[t].toolCallId, trs[t].toolName, trs[t].content, trs[t].isError, m.timestamp);
+        } else if (m.content) {
+          addCall('', '工具输出', m.content, false, m.timestamp);
+        }
+        continue;
+      }
+      if (m.role === 'assistant') {
+        var tcs = m.toolCalls || [];
+        for (var c = 0; c < tcs.length; c++) addCall(tcs[c].id, tcs[c].name, '', false, m.timestamp);
+        if (m.content && m.content.trim()) {
+          flushGroup();
+          items.push({ type: 'msg', m: m });
+        } else if (m.errorInfo) {
+          flushGroup();
+          items.push({ type: 'msg', m: m });
+        }
+        continue;
+      }
+      if (m.role === 'system') continue;
+      flushGroup();
+      items.push({ type: 'msg', m: m });
+    }
+    flushGroup();
+    return items;
+  }
+
   function renderDetail() {
     var sess = null;
     for (var i = 0; i < state.sessions.length; i++) {
@@ -404,6 +561,10 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
       titleEl.textContent = 'Netcatty 监控';
       box.innerHTML = '<div style="padding:20px;color:var(--muted);text-align:center">选择左侧会话查看</div>';
       stopBtn.style.display = 'none'; sendBtn.disabled = true;
+      document.getElementById('runProgress').style.display = 'none';
+      document.getElementById('runActions').style.display = 'none';
+      document.getElementById('queueBar').style.display = 'none';
+      sendBtn.style.display = '';
       return;
     }
     titleEl.textContent = sess.title || '未命名会话';
@@ -420,9 +581,23 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     var msgs = sess.messages || [];
     var hideTrailing = lv && streaming && msgs.length > 0 && msgs[msgs.length - 1].role === 'assistant';
     var html = streaming ? '<div class="streaming-note">● 正在流式回复…</div>' : '';
-    for (var j = 0; j < msgs.length; j++) {
-      if (hideTrailing && j === msgs.length - 1) continue;
-      var m = msgs[j];
+    var displayItems = buildDisplayItems(msgs, hideTrailing);
+    for (var j = 0; j < displayItems.length; j++) {
+      var item = displayItems[j];
+      if (item.type === 'tools') {
+        var rawNames = [];
+        for (var n = 0; n < item.calls.length; n++) rawNames.push(item.calls[n].name);
+        var summaryText = esc(buildToolsGroupSummary(rawNames));
+        var inner = '';
+        for (var q = 0; q < item.calls.length; q++) {
+          var tc = item.calls[q];
+          inner += '<div class="tool-item"><div class="tool-name">' + esc(tc.name) + (tc.isError ? '<span class="tool-err">（失败/报错）</span>' : '') + '</div>'
+            + (tc.out ? '<pre class="tool-out">' + esc(tc.out) + '</pre>' : '<div class="tool-none">（未记录文本输出）</div>') + '</div>';
+        }
+        html += '<details class="tools-group"><summary>' + summaryText + '</summary>' + inner + '</details>';
+        continue;
+      }
+      var m = item.m;
       var who = m.role === 'user' ? '用户' : m.role === 'assistant' ? 'AI' : m.role;
       var modelTag = m.model ? ' · ' + esc(m.model) : '';
       var body = '';
@@ -430,15 +605,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
         body += '<div class="errtxt">出错：' + esc(m.errorInfo.message || '') + (m.errorInfo.type ? ' (' + esc(m.errorInfo.type) + ')' : '') + '</div>';
       }
       if (m.statusText) body += '<div style="color:var(--amber);font-size:12px">' + esc(m.statusText) + '</div>';
-      if (m.content) body += '<div class="content">' + md(m.content) + '</div>';
-      if (m.toolCalls && m.toolCalls.length) {
-        body += '<details class="tools"><summary>工具调用 ×' + m.toolCalls.length + '</summary>';
-        for (var k = 0; k < m.toolCalls.length; k++) {
-          var tc = m.toolCalls[k] || {};
-          body += '<div style="margin-top:4px">· ' + esc(tc.toolName || tc.name || '?') + '</div>';
-        }
-        body += '</details>';
-      }
+      if (m.content) body += '<div class="content">' + md(m.content) + '</div>' + (m.role === 'assistant' ? artifactCardsHtml(m.content) : '');
       if (!body) body = '<div style="color:var(--muted);font-size:12px">(空)</div>';
       html += '<div class="msg ' + esc(m.role) + '">'
         + '<div class="who"><span class="r">' + esc(who) + '</span>' + modelTag + '<span style="margin-left:auto">' + fmtTime(m.timestamp) + '</span></div>'
@@ -448,6 +615,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
       var lvBody = '';
       if (lv.statusText) lvBody += '<div style="color:var(--amber);font-size:12px">' + esc(lv.statusText) + '</div>';
       if (lv.text || lv.reasoning) lvBody += '<div class="content">' + md(lv.text || lv.reasoning) + (lv.ended ? '' : '<span class="cursor"></span>') + '</div>';
+      if (lv.ended && lv.text) lvBody += artifactCardsHtml(lv.text);
       if (lv.err) lvBody += '<div class="errtxt">出错：' + esc(lv.err) + '</div>';
       var lvTools = liveToolsHtml(lv);
       if (lvTools) lvBody += '<div style="margin-top:4px">' + lvTools + '</div>';
@@ -458,6 +626,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     }
     var atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     box.innerHTML = html;
+    renderRunAux();
     if (atBottom || streaming) box.scrollTop = box.scrollHeight;
   }
 
@@ -493,9 +662,11 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
         state.sessions = data.sessions;
       }
       state.streamingIds = data.streamingIds || [];
+      if (data.artifacts) state.artifacts = data.artifacts;
       state.lastSavedAt = data.savedAt || state.lastSavedAt;
       state.lastError = '';
       state.lastSyncFailed = false;
+      flushQueues();
       document.getElementById('syncInfo').textContent = (data.savedAt
         ? '同步于 ' + fmtTime(data.savedAt) + ' · ' + state.sessions.length + ' 会话'
         : '等待快照') + ' · ' + BUILD;
@@ -519,8 +690,153 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     document.getElementById('authMask').style.display = 'flex';
   }
 
-  async function sendText(text) {
-    if (!text || !state.selectedId || state.sending) return false;
+  // ── Turn progress bar + local queue + steer ("插队", WorkBuddy-like) ──
+  var PHONE_QUEUE_KEY = 'netcatty_phone_queues_v1';
+  function loadPhoneQueues() {
+    try {
+      var raw = localStorage.getItem(PHONE_QUEUE_KEY);
+      var parsed = raw ? JSON.parse(raw) : {};
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (err) { return {}; }
+  }
+  function savePhoneQueues() {
+    try { localStorage.setItem(PHONE_QUEUE_KEY, JSON.stringify(phoneQueues)); } catch (err) {}
+  }
+  var phoneQueues = loadPhoneQueues();
+  var queueFlushInFlight = false;
+  var lastQueueFlushAt = 0;
+
+  function findSessionById(id) {
+    for (var i = 0; i < state.sessions.length; i++) if (state.sessions[i].id === id) return state.sessions[i];
+    return null;
+  }
+
+  function renderRunProgress() {
+    var el = document.getElementById('runProgress');
+    var sess = state.selectedId ? findSessionById(state.selectedId) : null;
+    if (!sess || !isStreaming(sess.id)) { el.style.display = 'none'; return; }
+    var lv = live[sess.id];
+    var prog = computeTurnProgress(sess.messages || [], lv ? lv.tools : null, Date.now());
+    var view = buildProgressView(prog);
+    el.innerHTML = '<div class="progress-main"><span class="progress-dot"></span><span>' + esc(view.main) + '</span></div>'
+      + (view.sub ? '<div class="progress-sub">' + esc(view.sub) + '</div>' : '');
+    el.style.display = 'block';
+  }
+
+  function renderQueueBar() {
+    var el = document.getElementById('queueBar');
+    var list = (state.selectedId && phoneQueues[state.selectedId]) || [];
+    if (!list.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    var out = '<div style="color:var(--muted);margin-bottom:5px;font-size:11px">排队队列（本轮结束后自动按序发送，点 ⚡ 可立即插队）：</div>';
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      var label = String(item.text || '').slice(0, 40);
+      out += '<div class="queue-item" data-qid="' + esc(item.id) + '">'
+        + '<span class="qtext">⏳ ' + esc(label) + (item.text.length > 40 ? '…' : '') + '</span>'
+        + '<button type="button" data-qsteer="' + esc(item.id) + '" title="立即插队发送">⚡</button>'
+        + '<button type="button" data-qdel="' + esc(item.id) + '" title="移出队列">×</button></div>';
+    }
+    el.innerHTML = out;
+    el.style.display = 'block';
+  }
+
+  function renderRunAux() {
+    var streaming = Boolean(state.selectedId && isStreaming(state.selectedId));
+    document.getElementById('runActions').style.display = streaming ? 'flex' : 'none';
+    if (streaming) {
+      document.getElementById('sendBtn').style.display = 'none';
+      document.getElementById('stopBtn').style.display = 'none';
+    } else {
+      document.getElementById('sendBtn').style.display = '';
+    }
+    renderRunProgress();
+    renderQueueBar();
+  }
+
+  function enqueueQueue(sessionId, text) {
+    var clean = String(text || '').trim();
+    if (!sessionId || !clean) return false;
+    if (!phoneQueues[sessionId]) phoneQueues[sessionId] = [];
+    if (phoneQueues[sessionId].length >= 20) { toast('排队队列已满（20 条）', true); return false; }
+    phoneQueues[sessionId].push({ id: 'q' + Date.now().toString(36) + Math.floor(Math.random() * 1000), text: clean, at: Date.now() });
+    savePhoneQueues();
+    renderQueueBar();
+    return true;
+  }
+
+  function removeQueueItem(sessionId, qid) {
+    var list = phoneQueues[sessionId];
+    if (!list) return;
+    phoneQueues[sessionId] = list.filter(function (x) { return x.id !== qid; });
+    if (!phoneQueues[sessionId].length) delete phoneQueues[sessionId];
+    savePhoneQueues();
+    renderQueueBar();
+  }
+
+  async function steerText(text, sessionId) {
+    var targetId = sessionId || state.selectedId;
+    var clean = String(text || '').trim();
+    if (!clean || !targetId || state.steering) return false;
+    state.steering = true;
+    var btn = document.getElementById('runSteerBtn');
+    btn.disabled = true;
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { try { ctl.abort(); } catch (e) {} }, 25000) : null;
+    var ok = false;
+    try {
+      var clientId = 'steer-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
+      var opts = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: targetId, text: clean, clientId: clientId })
+      };
+      if (ctl) opts.signal = ctl.signal;
+      var resp = await api('/api/steer', opts);
+      var data = await resp.json().catch(function () { return {}; });
+      if (resp.ok && data && data.ok) {
+        if (data.mode === 'steer') toast('⚡ 已插队：模型将在当前工具完成后看到这条指令');
+        else toast('⚡ 已打断旧执行并立即发出新指令');
+        ok = true;
+      } else {
+        toast('插队失败：' + ((data && data.error) || resp.status), true);
+      }
+    } catch (err) {
+      toast('插队请求失败：' + ((err && err.message) || 'network error'), true);
+    } finally {
+      if (timer) clearTimeout(timer);
+      state.steering = false;
+      btn.disabled = false;
+    }
+    return ok;
+  }
+
+  async function flushQueues() {
+    if (queueFlushInFlight || state.sending) return;
+    if (Date.now() - lastQueueFlushAt < 2000) return;
+    var bestSid = null, bestItem = null;
+    for (var sid in phoneQueues) {
+      var list = phoneQueues[sid];
+      if (!list || !list.length) continue;
+      if (isStreaming(sid)) continue;
+      var cand = list[0];
+      if (!bestItem || cand.at < bestItem.at) { bestSid = sid; bestItem = cand; }
+    }
+    if (!bestSid || !bestItem) return;
+    queueFlushInFlight = true;
+    try {
+      var ok = await sendText(bestItem.text, bestSid);
+      if (ok) {
+        removeQueueItem(bestSid, bestItem.id);
+        lastQueueFlushAt = Date.now();
+      }
+    } finally {
+      queueFlushInFlight = false;
+    }
+  }
+
+  async function sendText(text, explicitSessionId) {
+    var targetId = explicitSessionId || state.selectedId;
+    if (!text || !targetId || state.sending) return false;
     state.sending = true;
     document.getElementById('sendBtn').disabled = true;
     // The server queues commands durably and deduplicates on clientId, so a
@@ -533,7 +849,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
         var resp = await api('/api/send', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: state.selectedId, text: text, clientId: clientId, source: 'phone' })
+          body: JSON.stringify({ sessionId: targetId, text: text, clientId: clientId, source: 'phone' })
         });
         var data = await resp.json().catch(function () { return {}; });
         if (resp.ok && data.ok) {
@@ -556,6 +872,13 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     var input = document.getElementById('input');
     var text = input.value.trim();
     if (!text) return;
+    if (state.selectedId && isStreaming(state.selectedId)) {
+      if (enqueueQueue(state.selectedId, text)) {
+        input.value = ''; input.style.height = '40px';
+        toast('已加入排队，本轮结束后自动发送；想立即生效可点上方「⚡ 插队」');
+      }
+      return;
+    }
     var ok = await sendText(text);
     // Keep the draft on failure: the user can simply tap 发送 again.
     if (ok && text === input.value.trim()) { input.value = ''; input.style.height = '40px'; }
@@ -585,9 +908,11 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
       var st = await stResp.json();
       state.pendingSends = Number(st.pendingSends) || 0;
       document.getElementById('cfgPort').value = cfg.port || 8787;
-      document.getElementById('cfgUrls').textContent = st.urls && st.urls.length
-        ? '监控地址（同局域网可访问）：\\n' + st.urls.join('\\n')
-        : '未检测到局域网地址，可尝试 Tailscale IP：http://<ts-ip>:' + st.port + '/?token=' + st.token;
+      document.getElementById('cfgVoiceAutoSend').checked = voiceAutoSendEnabled();
+      if (st.httpsUrls && st.httpsUrls.length) { HTTPS_PORT = st.httpsPort || HTTPS_PORT; }
+      var httpPart = st.urls && st.urls.length ? ('普通监控地址（文字聊天）：\\n' + st.urls.join('\\n')) : '未检测到局域网地址';
+      var httpsPart = st.httpsUrls && st.httpsUrls.length ? ('\\n\\n语音输入安全地址（HTTPS，点 🎤 会自动跳转到这里）：\\n' + st.httpsUrls.join('\\n')) : '';
+      document.getElementById('cfgUrls').textContent = httpPart + httpsPart;
       document.getElementById('settings').classList.add('open');
     } catch (err) { toast('读取配置失败：' + err.message, true); }
   }
@@ -617,10 +942,171 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
     if (!sse) startSse();
   }
 
+  var HTTPS_PORT = Number((document.querySelector('meta[name="monitor-https-port"]') || {}).content || 0) || 0;
+  var voiceRecorder = null, voiceStream = null, voiceChunks = [], voiceTimer = null, voiceSec = 0, voiceCancel = false, voiceBusy = false;
+
+  function voiceAutoSendEnabled() {
+    // 2026-12-30 user preference: default to transcribe-into-composer, manual send.
+    try { return localStorage.getItem('monitor_voice_autosend') === '1'; } catch { return false; }
+  }
+  function setVoiceBar(html) {
+    var bar = document.getElementById('voiceBar');
+    if (!bar) return;
+    if (!html) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
+    bar.style.display = 'block';
+    bar.innerHTML = html;
+  }
+  function resetMicBtn() {
+    var btn = document.getElementById('micBtn');
+    btn.textContent = '🎤';
+    btn.style.background = 'var(--panel2)';
+    btn.style.color = 'var(--text)';
+  }
+  function httpsVoiceUrl() {
+    var hp = HTTPS_PORT || (Number(location.port || '8787') + 1);
+    return 'https://' + location.hostname + ':' + hp + '/?token=' + encodeURIComponent(token);
+  }
+  async function onMicClick() {
+    if (voiceBusy) return;
+    var btn = document.getElementById('micBtn');
+    if (voiceRecorder && voiceRecorder.state !== 'inactive') {
+      if (voiceTimer) { clearInterval(voiceTimer); voiceTimer = null; }
+      setVoiceBar('🎧 正在识别语音…');
+      try { voiceRecorder.stop(); } catch { finishVoiceRecording('audio/webm'); }
+      return;
+    }
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof window.MediaRecorder === 'undefined') {
+      var u = httpsVoiceUrl();
+      setVoiceBar('浏览器安全限制：HTTP 页面禁用麦克风。正在为你打开安全连接（HTTPS）…');
+      toast('切换到安全连接后点「仍然访问此网站」，再点 🎤 即可说话');
+      setTimeout(function () { location.href = u; }, 700);
+      return;
+    }
+    try {
+      var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceStream = stream;
+      voiceChunks = [];
+      voiceCancel = false;
+      var mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].filter(function (m) { return MediaRecorder.isTypeSupported(m); })[0] || '';
+      var rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      rec.ondataavailable = function (e) { if (e.data && e.data.size > 0) voiceChunks.push(e.data); };
+      rec.onstop = function () { finishVoiceRecording(mime || rec.mimeType || 'audio/webm'); };
+      rec.start();
+      voiceRecorder = rec;
+      if (voiceTimer) { clearInterval(voiceTimer); voiceTimer = null; }
+      voiceSec = 0;
+      btn.textContent = '⏹';
+      btn.style.background = 'var(--red)';
+      btn.style.color = '#fff';
+      setVoiceBar('🔴 正在录音 0s（再点一下 ⏹ 结束并识别） <a href="#" id="voiceCancelLink" style="color:var(--muted);margin-left:8px">取消</a>');
+      voiceTimer = setInterval(function () {
+        voiceSec += 1;
+        setVoiceBar('🔴 正在录音 ' + voiceSec + 's（再点一下 ⏹ 结束并识别） <a href="#" id="voiceCancelLink" style="color:var(--muted);margin-left:8px">取消</a>');
+      }, 1000);
+    } catch (err) {
+      setVoiceBar('麦克风权限被拒绝或未检测到麦克风：请在手机浏览器设置中允许访问麦克风后重试（' + esc((err && err.name) || '') + '）');
+      toast('麦克风权限被拒绝', true);
+    }
+  }
+  function finishVoiceRecording(mimeType) {
+    if (voiceTimer) { clearInterval(voiceTimer); voiceTimer = null; }
+    if (voiceStream) { try { voiceStream.getTracks().forEach(function (t) { t.stop(); }); } catch {} voiceStream = null; }
+    var wasCancel = voiceCancel;
+    voiceCancel = false;
+    voiceRecorder = null;
+    resetMicBtn();
+    if (wasCancel) { setVoiceBar(''); return; }
+    var blob = new Blob(voiceChunks, { type: mimeType || 'audio/webm' });
+    voiceChunks = [];
+    if (!blob.size) { setVoiceBar('录音为空，请重试'); setTimeout(function () { setVoiceBar(''); }, 2500); return; }
+    transcribeVoiceBlob(blob);
+  }
+  async function transcribeVoiceBlob(blob) {
+    voiceBusy = true;
+    var btn = document.getElementById('micBtn');
+    btn.disabled = true;
+    setVoiceBar('🎧 正在识别语音…');
+    var t = blob.type || '';
+    var ext = /mp4|aac/.test(t) ? 'm4a' : /wav/.test(t) ? 'wav' : /ogg/.test(t) ? 'ogg' : 'webm';
+    try {
+      var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function () { try { ctl.abort(); } catch {} }, 90000) : null;
+      var resp = await api('/api/stt?ext=' + ext, {
+        method: 'POST',
+        headers: { 'Content-Type': blob.type || 'application/octet-stream' },
+        body: blob,
+        signal: ctl ? ctl.signal : undefined,
+      });
+      if (timer) clearTimeout(timer);
+      var data = await resp.json().catch(function () { return {}; });
+      var text = (data && data.text ? String(data.text).trim() : '');
+      if (resp.ok && data && data.ok && text) {
+        if (voiceAutoSendEnabled() && !state.sending) {
+          setVoiceBar('🎤 已识别：' + esc(text.length > 60 ? text.slice(0, 60) + '…' : text));
+          await sendText(text);
+          setTimeout(function () { setVoiceBar(''); }, 1500);
+        } else {
+          var input = document.getElementById('input');
+          input.value = (input.value.trim() ? input.value.replace(/\\s+$/, '') + ' ' : '') + text;
+          input.style.height = '40px';
+          input.style.height = Math.min(120, input.scrollHeight) + 'px';
+          input.focus();
+          try { input.selectionStart = input.selectionEnd = input.value.length; } catch (e) {}
+          setVoiceBar('🎤 已识别填入输入框，请确认后手动点「发送」（未发出）');
+          setTimeout(function () { setVoiceBar(''); }, 3000);
+        }
+      } else if (resp.ok && data && data.ok && !text) {
+        setVoiceBar('没听清语音内容，请靠近麦克风再试一次');
+        setTimeout(function () { setVoiceBar(''); }, 3500);
+      } else {
+        setVoiceBar('语音识别失败：' + esc((data && data.error) || resp.status) + '（请再试一次）');
+      }
+    } catch (err) {
+      setVoiceBar('语音识别请求失败：' + esc((err && err.message) || '网络错误') + '（请检查网络后重试）');
+    } finally {
+      voiceBusy = false;
+      btn.disabled = false;
+    }
+  }
+
   document.getElementById('backBtn').addEventListener('click', function () {
     document.body.classList.remove('show-detail');
   });
   document.getElementById('sendBtn').addEventListener('click', send);
+  document.getElementById('runStopBtn').addEventListener('click', stopStream);
+  document.getElementById('runQueueBtn').addEventListener('click', send);
+  document.getElementById('runSteerBtn').addEventListener('click', async function () {
+    var input = document.getElementById('input');
+    var text = input.value.trim();
+    if (!text) { toast('先在输入框写好要插入的新指令，再点「⚡ 插队」'); return; }
+    var ok = await steerText(text, state.selectedId);
+    if (ok && text === input.value.trim()) { input.value = ''; input.style.height = '40px'; }
+  });
+  document.getElementById('queueBar').addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t || !state.selectedId || !t.getAttribute) return;
+    var delId = t.getAttribute('data-qdel');
+    var steerId = t.getAttribute('data-qsteer');
+    if (delId) { removeQueueItem(state.selectedId, delId); return; }
+    if (steerId) {
+      var list = phoneQueues[state.selectedId] || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === steerId) {
+          var item = list[i];
+          removeQueueItem(state.selectedId, steerId);
+          steerText(item.text, state.selectedId);
+          return;
+        }
+      }
+    }
+  });
+  document.getElementById('micBtn').addEventListener('click', onMicClick);
+  document.getElementById('voiceBar').addEventListener('click', function (e) {
+    if (e.target && e.target.id === 'voiceCancelLink') { e.preventDefault(); voiceCancel = true; try { voiceRecorder && voiceRecorder.stop(); } catch {} }
+  });
+  document.getElementById('cfgVoiceAutoSend').addEventListener('change', function (e) {
+    try { localStorage.setItem('monitor_voice_autosend', e.target.checked ? '1' : '0'); } catch {}
+  });
   document.getElementById('stopBtn').addEventListener('click', stopStream);
   document.getElementById('settingsBtn').addEventListener('click', openSettings);
   document.getElementById('cfgCancel').addEventListener('click', function () {
@@ -657,6 +1143,7 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
   poll();
   startSse();
   state.timer = setInterval(poll, 2500);
+  setInterval(function () { renderRunProgress(); }, 1000);
 })();
 </script>
 </body>
@@ -667,7 +1154,8 @@ const MONITOR_DASHBOARD_HTML = `<!DOCTYPE html>
  * Escaping `<` as \\u003c prevents a `</script>` inside a chat message from
  * breaking out of the inline script tag.
  */
-function renderMonitorDashboardHtml(snapshot) {
+function renderMonitorDashboardHtml(snapshot, opts) {
+  const httpsPort = opts && Number(opts.httpsPort) ? Number(opts.httpsPort) : 0;
   let json = "null";
   try {
     if (snapshot && Array.isArray(snapshot.sessions)) {
@@ -675,6 +1163,7 @@ function renderMonitorDashboardHtml(snapshot) {
         savedAt: snapshot.savedAt || null,
         streamingIds: Array.isArray(snapshot.streamingIds) ? snapshot.streamingIds : [],
         sessions: snapshot.sessions,
+        artifacts: snapshot.artifacts || {},
       })
         .replace(/</g, "\\u003c")
         .replace(/\u2028/g, "\\u2028")
@@ -683,7 +1172,13 @@ function renderMonitorDashboardHtml(snapshot) {
   } catch {
     json = "null";
   }
-  return MONITOR_DASHBOARD_HTML.replace(BOOTSTRAP_MARK, () => json);
+  const helpersJs = [shortToolName, formatElapsed, buildToolsGroupSummary, computeTurnProgress, buildProgressView]
+    .map((fn) => fn.toString())
+    .join("\n");
+  return MONITOR_DASHBOARD_HTML
+    .replace("/*__TURN_PROGRESS_HELPERS__*/", () => helpersJs)
+    .replace(BOOTSTRAP_MARK, () => json)
+    .replace("__MONITOR_HTTPS_PORT__", String(httpsPort));
 }
 
 module.exports = { MONITOR_DASHBOARD_HTML, renderMonitorDashboardHtml };

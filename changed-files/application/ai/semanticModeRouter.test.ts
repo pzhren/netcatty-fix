@@ -6,6 +6,7 @@ import {
   parseSemanticMode,
   fallbackModeDecision,
   resolveHostAgentForMode,
+  resolveSemanticModeHosts,
   type SemanticMode,
 } from './semanticModeRouter';
 
@@ -79,6 +80,25 @@ test('resolveHostAgentForMode returns null when host missing/disabled/no agents'
     externalAgents: [{ id: 'host-a', enabled: true, available: true }] as any,
     agentModelMap: {}, hostAgentId: 'not-there',
   }), null);
+});
+
+test('resolveSemanticModeHosts puts configured host first and keeps other usable agents as fallbacks', () => {
+  const agents = [
+    { id: 'claude', enabled: true, available: true },
+    { id: 'codex', enabled: true, available: true },
+    { id: 'off', enabled: false, available: true },
+    { id: 'not-installed', enabled: true, available: false },
+  ] as any;
+  const hosts = resolveSemanticModeHosts({
+    externalAgents: agents, agentModelMap: { claude: 'c-model' }, hostAgentId: 'codex',
+  });
+  assert.deepEqual(hosts.map((h) => h.agent.id), ['codex', 'claude']);
+  assert.equal(hosts[1].modelId, 'c-model');
+});
+
+test('parseSemanticMode finds JSON embedded in reasoning prose (reasoning-only models)', () => {
+  const reasoning = '分析一下任务意图。该任务可并行拆成三份独立报告，判定为 collab。\n{"mode":"collab","reason":"三台巡检互相独立"}';
+  assert.equal(parseSemanticMode(reasoning)?.mode, 'collab');
 });
 
 test('the exact regression case would be decided by semantics, not by ' +

@@ -14,7 +14,8 @@
  *   - continue: run ended → sending starts a new round (preserveHistory)
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Activity, ChevronDown, CircleStop, Copy, Eraser, Gauge, History, Info, MessagesSquare, OctagonX, Pause, Play, RefreshCw, Settings2, ShieldCheck, Zap } from 'lucide-react';
 import type { AISession } from '../../infrastructure/ai/types';
 import type { ExternalAgentConfig } from '../../infrastructure/ai/types';
@@ -31,6 +32,11 @@ import {
   type SupervisorPendingEcho,
 } from '../../application/state/supervisorOptimisticEcho';
 import { queueSupervisorUserInstruction, requestSupervisorInterrupt, stopSupervisorTargetStreaming } from '../../application/state/supervisorRuntime';
+import { parseAgentMention, getAgentMentionLabel, splitMentionSegments, moveCaretAcrossMention, type MentionModelLike } from '../../application/ai/taskRouter';
+import { resolveFavoriteModels, servableFavoriteModels, parseSupervisorModelSegments, getModelMentionLabel, resolveModelDisplayName, toModelMentionToken, type FavoriteModelEntry, type SupervisorModelStage } from '../../application/ai/modelMention';
+import { readComposerModelPrefs, subscribeComposerModelPrefs, toggleComposerPinnedModel } from '../../infrastructure/ai/composerModelPrefs';
+import { MentionHighlightOverlay, MENTION_COMPOSER_METRICS } from './MentionHighlightOverlay';
+import { MentionGroupedMenu, type MentionGroupSpec, type MentionGroupedMenuHandle } from './MentionGroupedMenu';
 import { toast } from '../ui/toast';
 import { cn } from '../../lib/utils';
 import { LazyMessageResponse } from '../ai-elements/LazyMessageResponse';
@@ -75,10 +81,25 @@ interface SupervisorSidePanelProps {
   taskModelFallback?: string;
   /** Agent id used for a freshly created session when none is active yet. */
   taskAgentId?: string;
-  /** Returns the active session, or creates one from the current draft. */
-  onEnsureSession: () => AISession | null;
+  /** Returns the active session, or creates one from the current draft.
+   *  A truthy agentId targets that agent (creating a session for it when the
+   *  active session belongs to someone else) — used by @agent mentions. */
+  onEnsureSession: (agentId?: string) => AISession | null;
   /** Discovered external CLI agents — feeds the multi-agent squad editor. */
   externalAgents: ExternalAgentConfig[];
+  /** Scope used by ComposerModelPicker's pinned/favorite models. */
+  pickerScope?: string;
+  /** Vault hosts/notes for @mention highlighting in the supervisor composer. */
+  hosts?: Array<{ label: string; hostname?: string }>;
+  notes?: Array<{ title: string }>;
+  /**
+   * Provider catalog display names, so @收藏模型 reads exactly like the model
+   * picker row (2026-12-24: "收藏与显示的模型名称不一致").
+   */
+  favoriteModelNames?: {
+    models: ReadonlyMap<string, string>;
+    providers: ReadonlyMap<string, string>;
+  };
 }
 
 const STATUS_TONE: Record<string, string> = {
@@ -353,6 +374,10 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
   taskAgentId,
   onEnsureSession,
   externalAgents,
+  pickerScope = 'catty',
+  hosts = [],
+  notes = [],
+  favoriteModelNames,
 }) => {
   const state = useSupervisorSession();
   const { sessions: sessionSnapshots } = useAISessionsStore();
@@ -362,6 +387,28 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
   // Single composer draft shared by all three composer modes (start / queue /
   // continue) — like the autonomous chat, exactly one input at the bottom.
   const [draft, setDraft] = useState('');
+  // 2026-12-24：@收藏模型 分段协作。收藏模型复用模型选择器的置顶列表。
+  const [pinnedPrefs, setPinnedPrefs] = useState(() => readComposerModelPrefs(pickerScope).pinned);
+  useEffect(() => subscribeComposerModelPrefs(() => {
+    setPinnedPrefs(readComposerModelPrefs(pickerScope).pinned);
+  }), [pickerScope]);
+  const favoriteModels = useMemo<FavoriteModelEntry[]>(
+    () => resolveFavoriteModels({
+      pinned: pinnedPrefs,
+      modelPool,
+      catalogNames: favoriteModelNames?.models,
+      providerNames: favoriteModelNames?.providers,
+    }),
+    [pinnedPrefs, modelPool, favoriteModelNames],
+  );
+  const [atMenuOpen, setAtMenuOpen] = useState(false);
+  const [atMenuInitialGroup, setAtMenuInitialGroup] = useState<MentionGroupSpec['id'] | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const mirrorRef = useRef<HTMLDivElement | null>(null);
+  // 2026-12-24：@分组菜单的键盘控制句柄。
+  const atMentionGroupMenuRef = useRef<MentionGroupedMenuHandle | null>(null);
+  const [pendingModelStages, setPendingModelStages] = useState<SupervisorModelStage[]>([]);
+  const modelStageBusyRef = useRef(false);
   const [plan, setPlan] = useState('');
   // Budget inputs start from the user's last saved settings (persisted across
   // sessions / restarts) instead of hardcoded defaults.
@@ -608,6 +655,87 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
     ?? taskAgentId
     ?? 'catty';
   const externalTaskAgent = effectiveTaskAgentId !== 'catty';
+  // Only models this run's task Agent can actually serve are mentionable.
+  // Stages share one session (so the next model sees the previous findings), so
+  // they never switch the executor — an unreachable model would just run wrong.
+  const servableFavorites = useMemo<FavoriteModelEntry[]>(
+    () => servableFavoriteModels(favoriteModels, effectiveTaskAgentId),
+    [favoriteModels, effectiveTaskAgentId],
+  );
+  // Pinned models the current task Agent cannot serve. They stay visible (the
+  // pin itself is shared with the model picker) but are named explicitly, so a
+  // missing @token in the menu never looks like a bug.
+  const unservablePinned = useMemo<FavoriteModelEntry[]>(
+    () => favoriteModels.filter((fav) => !servableFavorites.includes(fav)),
+    [favoriteModels, servableFavorites],
+  );
+  // @agent mention inside the supervisor composer (2026-12-22): same short
+  // labels as the workbench / chat composer.
+  const mentionAgents = useMemo(() => [
+    { id: 'catty', name: t('ai.defaultAgent.catty') },
+    ...externalAgents
+      .filter((agent) => agent.enabled !== false && agent.available !== false)
+      .map((agent) => ({ id: agent.id, name: agent.name || agent.id })),
+  ], [externalAgents, t]);
+  const stripAgentMention = useCallback((raw: string) => {
+    const parsed = parseAgentMention(raw, mentionAgents);
+    return { text: (parsed ? parsed.cleanedText : raw).trim(), agentId: parsed?.agentId };
+  }, [mentionAgents]);
+
+  const parseComposerMention = useCallback((raw: string) => {
+    // @收藏模型 与 @agent 同时存在时，两者都从目标文本剥离（模型由分段执行消费）。
+    // 模型 token 可能是 auto/auto、group/free 等带正则字符的 id，必须转义。
+    const modelPattern = servableFavorites.length
+      ? new RegExp(servableFavorites.map((m) => `@${m.token}`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g')
+      : null;
+    const withoutModels = modelPattern ? raw.replace(modelPattern, '').trim() : raw;
+    const stripped = stripAgentMention(withoutModels);
+    return { goal: stripped.text, agentId: stripped.agentId };
+  }, [servableFavorites, stripAgentMention]);
+
+  const favoriteMentionTokens = useMemo<MentionModelLike[]>(
+    () => servableFavorites.map((m) => ({ token: m.token })),
+    [servableFavorites],
+  );
+  const supervisorMentionActive = useMemo(
+    () => Boolean(draft) && splitMentionSegments(draft, mentionAgents, [], { models: favoriteMentionTokens })
+      .some((seg) => seg.mention),
+    [draft, mentionAgents, favoriteMentionTokens],
+  );
+  useLayoutEffect(() => {
+    const ta = composerRef.current;
+    const mirror = mirrorRef.current;
+    if (!ta || !mirror) return;
+    const cs = getComputedStyle(ta);
+    mirror.style.fontSize = cs.fontSize;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.fontFamily = cs.fontFamily;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.padding = cs.padding;
+    mirror.style.fontWeight = cs.fontWeight;
+  }, [supervisorMentionActive]);
+
+  const toggleFavoriteModel = useCallback((entry: { providerId?: string; modelId: string }) => {
+    toggleComposerPinnedModel(pickerScope, entry);
+  }, [pickerScope]);
+
+  const insertSupervisorMention = useCallback((token: string) => {
+    const ta = composerRef.current;
+    const current = ta?.value ?? draft;
+    const caret = ta?.selectionStart ?? current.length;
+    const before = current.slice(0, caret);
+    const after = current.slice(caret);
+    const trailing = /(^|\s)@([^\s@]*)$/.exec(before);
+    const base = trailing ? before.slice(0, before.length - trailing[2].length - 1) : before;
+    const next = `${base}${base && !base.endsWith(' ') ? ' ' : ''}@${token} ${after}`;
+    setDraft(next);
+    setAtMenuOpen(false);
+    requestAnimationFrame(() => {
+      ta?.focus();
+      const pos = base.length + (base && !base.endsWith(' ') ? 1 : 0) + token.length + 2;
+      ta?.setSelectionRange(pos, pos);
+    });
+  }, [draft]);
 
   // Task model — same shared pool: a pool entry carries its backend, so the
   // dispatch override gets the right provider without a separate picker.
@@ -641,93 +769,134 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
     }
   }, [runningHere, maxRounds, maxMinutes, stallLimit, errorLimit, t]);
 
+  const startStage = useCallback(async (stage: SupervisorModelStage, options: {
+    targetSessionId: string;
+    targetLabel: string;
+    preserveHistory: boolean;
+    tasks?: string[];
+    mode?: 'think' | 'list';
+  }) => {
+    const taskModelPayload = stage.taskModel ?? buildTaskModelPayload(taskModel);
+    const echoId = pushPendingEcho(stage.goal);
+    await supervisorActions.start({
+      goal: stage.goal,
+      targetSessionId: options.targetSessionId,
+      targetLabel: options.targetLabel,
+      tasks: options.tasks ?? [],
+      mode: options.mode ?? 'think',
+      taskModel: taskModelPayload,
+      budget: {
+        maxRounds,
+        maxWallClockSec: Math.max(1, maxMinutes) * 60,
+        stallLimit,
+        errorLimit,
+      },
+      ...(options.preserveHistory ? { preserveHistory: true } : {}),
+    });
+    return echoId;
+  }, [buildTaskModelPayload, taskModel, maxRounds, maxMinutes, stallLimit, errorLimit, pushPendingEcho]);
+
   const handleStart = useCallback(async () => {
+    // Split by @favorite model into ordered stages; each runs serially with its
+    // own task model. No @model → single stage with taskModel:null (restores the
+    // configured model below the dialog).
+    const stages = parseSupervisorModelSegments(stripAgentMention(draft).text, servableFavorites);
+    // Empty means the input was nothing but a hand-off word plus @model
+    // ("交给@GPT") — there is no task to run, so ask for one instead of
+    // dispatching the connector as if it were an instruction.
+    if (!stages.length) {
+      toast.error(t('supervisor.goalRequired'));
+      return;
+    }
+    const parsedMention = parseComposerMention(draft);
+    if (!parsedMention.goal) {
+      toast.error(t('supervisor.goalRequired'));
+      return;
+    }
     // Fresh draft view: create the session on the fly (same path as the first
     // composer send), so the very first goal input can launch supervision.
-    const target = session ?? onEnsureSession();
+    // @agent mention designates the task agent for this run (2026-12-22).
+    const target = parsedMention.agentId
+      ? (onEnsureSession(parsedMention.agentId) ?? onEnsureSession())
+      : (session ?? onEnsureSession());
     if (!target) {
       toast.error(t('supervisor.toast.noTarget'));
       return;
     }
-    const goal = draft.trim();
-    if (!goal) {
-      toast.error(t('supervisor.goalRequired'));
-      return;
-    }
+    const effectiveStages = stages;
+    const targetLabel = target.title || target.id;
     setBusy(true);
-    // Echo the goal immediately — the transcript shows what was asked before
-    // the main process answers (start is an IPC round trip plus a persist).
-    const echoId = pushPendingEcho(goal);
     try {
-      const taskModelPayload = buildTaskModelPayload(taskModel);
-      await supervisorActions.start({
-        goal,
+      const first = effectiveStages[0];
+      const echoId = await startStage(first, {
         targetSessionId: target.id,
-        targetLabel: target.title || target.id,
-        tasks: plan.split('\n').map((line) => line.trim()).filter(Boolean).slice(0, MAX_TASK_LINES),
-        mode: 'think',
-        taskModel: taskModelPayload,
-        budget: {
-          maxRounds,
-          maxWallClockSec: Math.max(1, maxMinutes) * 60,
-          stallLimit,
-          errorLimit,
-        },
+        targetLabel,
+        preserveHistory: false,
+        tasks: plan.split(String.fromCharCode(10)).map((line) => line.trim()).filter(Boolean).slice(0, MAX_TASK_LINES),
       });
-      // A new run invalidates the previous run's debrief card — drop only the
-      // active card; the saved summary history survives for later review.
+      // A new run invalidates the previous run's debrief card.
       runSummaryAbortRef.current?.abort();
       runSummaryAbortRef.current = null;
       clearSupervisorRunSummaryRecord();
+      if (effectiveStages.length > 1) {
+        setPendingModelStages(effectiveStages.slice(1));
+      } else {
+        setPendingModelStages([]);
+      }
       setDraft('');
       toast.success(t('supervisor.toast.started'));
+      return;
     } catch (err) {
-      dropPendingEcho(echoId);
+      setPendingModelStages([]);
       toast.error(t('supervisor.toast.failed'));
       console.warn('[Supervisor] side-panel start failed:', err);
     } finally {
       setBusy(false);
     }
-  }, [session, onEnsureSession, draft, plan, maxRounds, maxMinutes, stallLimit, errorLimit, taskModel, buildTaskModelPayload, pushPendingEcho, dropPendingEcho, t]);
+  }, [session, onEnsureSession, draft, plan, maxRounds, maxMinutes, stallLimit, errorLimit, taskModel, buildTaskModelPayload, pushPendingEcho, dropPendingEcho, parseComposerMention, servableFavorites, startStage, stripAgentMention, t]);
 
   const handleContinue = useCallback(async () => {
-    const instruction = draft.trim();
+    const parsedMention = parseComposerMention(draft);
+    const instruction = parsedMention.goal;
     if (!instruction || !state.targetSessionId) return;
+    const stages = parseSupervisorModelSegments(stripAgentMention(draft).text, servableFavorites);
+    // Nothing but a hand-off word plus @model — no task to continue with.
+    if (!stages.length) {
+      toast.error(t('supervisor.goalRequired'));
+      return;
+    }
+    const effectiveStages = stages;
+    // @agent switched the designated task agent: continue on a session owned by
+    // that agent instead of silently reusing the old one (2026-12-22).
+    const switchedAgentId = parsedMention.agentId && parsedMention.agentId !== effectiveTaskAgentId
+      ? parsedMention.agentId
+      : null;
+    const switchedTarget = switchedAgentId ? (onEnsureSession(switchedAgentId) ?? session) : null;
     setBusy(true);
-    const echoId = pushPendingEcho(instruction);
     try {
-      // Start a fresh supervision round on the same target; the previous
-      // transcript is preserved (preserveHistory) so the conversation reads
-      // as one continuous thread. Use the CURRENT settings instead of the
-      // previous run's snapshot — otherwise a model changed after the run
-      // ended (or cleared back to "follow default") is silently ignored.
-      await supervisorActions.start({
-        goal: instruction,
-        targetSessionId: state.targetSessionId,
-        targetLabel: state.targetLabel,
-        tasks: [],
+      const first = effectiveStages[0];
+      const targetSessionId = switchedTarget?.id ?? state.targetSessionId;
+      const targetLabel = switchedTarget ? (switchedTarget.title || switchedTarget.id) : state.targetLabel;
+      const echoId = await startStage(first, {
+        targetSessionId,
+        targetLabel,
+        preserveHistory: !switchedTarget,
         mode: state.mode,
-        taskModel: buildTaskModelPayload(taskModel),
-        budget: {
-          maxRounds,
-          maxWallClockSec: Math.max(1, maxMinutes) * 60,
-          stallLimit,
-          errorLimit,
-        },
-        preserveHistory: true,
       });
+      setPendingModelStages(effectiveStages.slice(1));
       setDraft('');
       toast.success(t('supervisor.toast.started'));
     } catch (err) {
-      dropPendingEcho(echoId);
+      setPendingModelStages([]);
       toast.error(t('supervisor.toast.failed'));
       console.warn('[Supervisor] side-panel continue failed:', err);
     } finally {
       setBusy(false);
     }
-  }, [draft, state.targetSessionId, state.targetLabel, state.mode, maxRounds, maxMinutes, stallLimit, errorLimit, taskModel, buildTaskModelPayload, pushPendingEcho, dropPendingEcho, t]);
+  }, [draft, state.targetSessionId, state.targetLabel, state.mode, maxRounds, maxMinutes, stallLimit, errorLimit, taskModel, buildTaskModelPayload, pushPendingEcho, dropPendingEcho, parseComposerMention, effectiveTaskAgentId, onEnsureSession, session, servableFavorites, startStage, stripAgentMention, t]);
 
   const handleStop = useCallback(async () => {
+    setPendingModelStages([]);
     setBusy(true);
     try {
       stopSupervisorTargetStreaming(state.targetSessionId);
@@ -742,6 +911,7 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
   }, [state.targetSessionId, t]);
 
   const handleClear = useCallback(async () => {
+    setPendingModelStages([]);
     setBusy(true);
     try {
       runSummaryAbortRef.current?.abort();
@@ -802,6 +972,56 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
       toast.error(t('supervisor.toast.notRunning'));
     }
   }, [draft, busy, runningHere, pushPendingEcho, dropPendingEcho, t]);
+
+  // 2026-12-25：AI 工作台欢迎页在检测到 @收藏模型 时切到监督模式，并通过此
+  // 事件把原文交给监督控制台，保证工作台/IDE 两个入口走同一套分段协作。
+  useEffect(() => {
+    const onStartText = (event: Event) => {
+      const text = (event as CustomEvent<{ text?: string }>).detail?.text;
+      if (!text) return;
+      // Multiple side-panel instances (workbench + terminal tab) can be mounted
+      // at once; only the visible one must consume the handoff.
+      const rect = composerRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      setDraft(text);
+      // Next tick so handleComposerSend sees the updated draft.
+      window.setTimeout(() => handleComposerSend(), 60);
+    };
+    window.addEventListener('netcatty:supervisor-start-text', onStartText);
+    return () => window.removeEventListener('netcatty:supervisor-start-text', onStartText);
+  }, [handleComposerSend]);
+
+  // 串行执行 @收藏模型 分段：上一段 run 结束后自动启动下一段，
+  // 保留历史；手动 stop/clear 时清空队列，不会误启动下一段。
+  useEffect(() => {
+    if (pendingModelStages.length === 0 || modelStageBusyRef.current) return;
+    if (running) return;
+    if (state.status === 'stopped' || state.status === 'idle') {
+      setPendingModelStages([]);
+      return;
+    }
+    if (!state.targetSessionId) {
+      setPendingModelStages([]);
+      return;
+    }
+    const [next, ...rest] = pendingModelStages;
+    modelStageBusyRef.current = true;
+    void (async () => {
+      try {
+        await startStage(next, {
+          targetSessionId: state.targetSessionId!,
+          targetLabel: state.targetLabel,
+          preserveHistory: true,
+        });
+        setPendingModelStages(rest);
+      } catch (err) {
+        console.warn('[Supervisor] staged model run failed:', err);
+        setPendingModelStages([]);
+      } finally {
+        modelStageBusyRef.current = false;
+      }
+    })();
+  }, [pendingModelStages, running, state.status, state.targetSessionId, state.targetLabel, startStage]);
 
   const composerDisabled = busy;
   const composerSendDisabled = composerDisabled || !draft.trim();
@@ -1013,6 +1233,63 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
           </button>
           {settingsOpen && (
             <div className="flex flex-col gap-1.5 border-t border-border/40 px-2 py-1.5" data-supervisor-settings-body="true">
+        {/* ⭐ 收藏模型（复用模型选择器置顶）：@收藏模型 分段协作 */}
+        <div data-supervisor-favorite-models="true" className="rounded border border-border/50 bg-muted/20 px-2 py-1.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground/85">
+            <span>⭐</span>
+            <span>{t('supervisor.side.favoriteModels')}</span>
+            <span className="ml-auto text-[10px] font-normal text-muted-foreground/60">{t('supervisor.side.modelStageHint')}</span>
+          </div>
+          {modelPool.length === 0 ? (
+            <div className="mt-1 text-[10px] text-muted-foreground/60">{t('ai.chat.mentionModelsEmpty')}</div>
+          ) : (
+            <div className="mt-1 flex flex-wrap gap-1">
+              {modelPool.map((entry) => {
+                const pinned = pinnedPrefs.some((p) => p.modelId === entry.modelId
+                  && (!p.providerId || (entry.backend.kind === 'provider' && entry.backend.providerId === p.providerId)));
+                const pref = {
+                  ...(entry.backend.kind === 'provider' ? { providerId: entry.backend.providerId } : {}),
+                  modelId: entry.modelId,
+                };
+                // 2026-12-24: show the SAME name the model picker shows for this
+                // model, so the chip never reads "@Claude" while the picker says
+                // "国外-免费".
+                const displayName = resolveModelDisplayName({
+                  modelId: entry.modelId,
+                  ...(entry.backend.kind === 'provider' ? { providerId: entry.backend.providerId } : {}),
+                  ...(favoriteModelNames?.models ? { catalogNames: favoriteModelNames.models } : {}),
+                  fallbackLabel: entry.label,
+                });
+                return (
+                  <button
+                    key={`${entry.backend.kind}:${entry.modelId}:${entry.backend.kind === 'provider' ? entry.backend.providerId : entry.backend.agentId}`}
+                    type="button"
+                    data-supervisor-favorite-model={entry.modelId}
+                    aria-pressed={pinned}
+                    onClick={() => toggleFavoriteModel(pref)}
+                    className={cn(
+                      'rounded border px-1.5 py-0.5 text-[10px] transition-colors',
+                      pinned
+                        ? 'border-violet-500/40 bg-violet-500/10 text-violet-600 dark:text-violet-300'
+                        : 'border-border/60 text-muted-foreground hover:bg-muted/50',
+                    )}
+                    title={`${displayName} · ${entry.vendor}`}
+                  >
+                    {pinned ? '★' : '☆'} @{toModelMentionToken(displayName) || getModelMentionLabel(entry.modelId)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {unservablePinned.length > 0 && (
+            <div
+              className="mt-1 text-[10px] text-amber-600/80 dark:text-amber-400/80"
+              data-supervisor-favorite-unservable="true"
+            >
+              {t('supervisor.side.favoriteModelsUnavailable', { names: unservablePinned.map((fav) => `@${fav.token}`).join('、') })}
+            </div>
+          )}
+        </div>
         <label className="block text-[11px] text-muted-foreground">
           {t('supervisor.tasksOptional')}
           <textarea
@@ -1142,21 +1419,117 @@ export const SupervisorSidePanel: React.FC<SupervisorSidePanelProps> = ({
         data-supervisor-composer-mode={composerMode}
       >
         <div className="flex flex-wrap items-end gap-1.5">
-          <textarea
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                handleComposerSend();
-              }
-            }}
-            placeholder={composerPlaceholder}
-            rows={2}
-            disabled={composerDisabled}
-            className="w-full min-w-0 basis-full resize-none rounded-md border border-border bg-background px-2 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary/50 disabled:opacity-60"
-            data-supervisor-composer-input={draft}
-          />
+          <div className="relative w-full min-w-0 basis-full">
+            <MentionHighlightOverlay
+              ref={mirrorRef}
+              text={draft}
+              agents={mentionAgents}
+              mentionHosts={hosts}
+              mentionNotes={notes}
+              mentionModels={favoriteMentionTokens}
+              className={supervisorMentionActive ? 'px-2 py-1.5 text-xs leading-relaxed' : 'invisible'}
+              style={{ fontSize: '12px', lineHeight: '1.375rem', padding: '6px 8px' }}
+            />
+            <textarea
+              ref={composerRef}
+              value={draft}
+              onChange={(event) => {
+                const value = event.target.value;
+                setDraft(value);
+                if (value.endsWith('@')) {
+                  setAtMenuInitialGroup(null);
+                  setAtMenuOpen(true);
+                } else if (!value.includes('@')) {
+                  setAtMenuOpen(false);
+                }
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                // 2026-12-24：@分组菜单全键盘可用（上下键选组、回车展开、
+                // 回车/空格选中）。必须先于发送处理，否则回车会直接发出指令。
+                if (atMenuOpen) {
+                  const handled = atMentionGroupMenuRef.current?.handleKey(event.key, event.shiftKey);
+                  if (handled) {
+                    event.preventDefault();
+                    return;
+                  }
+                }
+                if (event.key === 'Escape' && atMenuOpen) {
+                  event.preventDefault();
+                  setAtMenuOpen(false);
+                  return;
+                }
+                if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+                  && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+                  && composerRef.current && composerRef.current.selectionStart === composerRef.current.selectionEnd) {
+                  const next = moveCaretAcrossMention({
+                    text: draft,
+                    caret: composerRef.current.selectionStart,
+                    direction: event.key === 'ArrowLeft' ? 'left' : 'right',
+                    agents: mentionAgents,
+                    files: [],
+                    extras: { hosts, notes, models: favoriteMentionTokens },
+                  });
+                  if (next != null) {
+                    event.preventDefault();
+                    composerRef.current.setSelectionRange(next, next);
+                    return;
+                  }
+                }
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
+                  handleComposerSend();
+                }
+              }}
+              placeholder={composerPlaceholder}
+              rows={2}
+              disabled={composerDisabled}
+              className={cn(
+                'relative w-full min-w-0 resize-none rounded-md border border-border bg-background px-2 py-1.5 text-xs leading-relaxed text-foreground outline-none focus:border-primary/50 disabled:opacity-60',
+                supervisorMentionActive ? 'text-transparent' : undefined,
+              )}
+              style={{ caretColor: 'hsl(var(--foreground))' }}
+              data-supervisor-composer-input={draft}
+            />
+            {atMenuOpen && createPortal(
+              <>
+                <div className="fixed inset-0 z-[999]" onClick={() => setAtMenuOpen(false)} />
+                <MentionGroupedMenu
+                  ref={atMentionGroupMenuRef}
+                  key={atMenuInitialGroup ?? 'collapsed'}
+                  defaultExpanded={atMenuInitialGroup}
+                  style={(() => {
+                    const rect = composerRef.current?.getBoundingClientRect();
+                    return { left: rect?.left ?? 0, bottom: window.innerHeight - (rect?.top ?? 0) + 8 };
+                  })()}
+                  onClose={() => setAtMenuOpen(false)}
+                  groups={[
+                    {
+                      id: 'model',
+                      label: t('ai.chat.mentionGroupModels'),
+                      icon: '⭐',
+                      items: servableFavorites.map((model) => ({
+                        id: model.modelId,
+                        label: model.label,
+                        onPick: () => insertSupervisorMention(model.token),
+                      })),
+                    },
+                    {
+                      id: 'agent',
+                      label: t('ai.chat.mentionGroupAgents'),
+                      icon: '🤖',
+                      items: mentionAgents.map((agent) => ({
+                        id: agent.id,
+                        label: agent.name,
+                        onPick: () => insertSupervisorMention(agent.name),
+                      })),
+                    },
+                  ]}
+                />
+              </>,
+              document.body,
+            )}
+          </div>
           {controlsHere && (
             <>
               <button

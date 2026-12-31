@@ -10,7 +10,7 @@
 import React from 'react';
 import { Combobox } from '../ui/combobox';
 import { cn } from '../../lib/utils';
-import { buildModelOptions, DEFAULT_MODEL_VALUE } from './modelPickerOptions';
+import { buildModelOptions, DEFAULT_MODEL_VALUE, modelDisplayLabel } from './modelPickerOptions';
 
 /** Above this many presets a plain select becomes hard to navigate. */
 export const SEARCHABLE_MODEL_THRESHOLD = 30;
@@ -28,7 +28,7 @@ interface AgentModelPickerProps {
   emptyText: string;
   ariaLabel?: string;
   /** Diagnostic hook, e.g. `data-agent-model-select={agentId}`. */
-  dataAttrName: 'data-agent-model-select' | 'data-model-config-select';
+  dataAttrName: 'data-agent-model-select' | 'data-model-config-select' | 'data-squad-host-model-select';
   dataId: string;
   className?: string;
   title?: string;
@@ -60,7 +60,7 @@ export const AgentModelPicker: React.FC<AgentModelPickerProps> = ({
         {...{ [dataAttrName]: dataId }}
       >
         <option value={DEFAULT_MODEL_VALUE}>{defaultLabel}</option>
-        {current && !hasCurrentOption && <option value={current}>{current}</option>}
+        {current && !hasCurrentOption && <option value={current}>{modelDisplayLabel(current, presets)}</option>}
         {presets.map((preset) => (
           <option key={preset.id} value={preset.id}>
             {preset.name && preset.name !== preset.id ? `${preset.name} · ${preset.id}` : preset.id}
@@ -79,8 +79,12 @@ export const AgentModelPicker: React.FC<AgentModelPickerProps> = ({
       emptyText={emptyText}
       clearable={false}
       compact
-      className={cn('min-w-0', className)}
-      triggerClassName="h-[22px] px-1.5 text-[10.5px]"
+      fitContentWidth
+      // `className` is the trigger style (same contract as the native <select>
+      // branch above). Passing it as Combobox's `className` leaks it onto the
+      // PopoverContent portal — e.g. callers' `bg-transparent` overrides
+      // `bg-popover` and makes the dropdown background transparent.
+      triggerClassName={cn(className, 'h-[22px] px-1.5 text-[10.5px]')}
       ariaLabel={ariaLabel}
       dataAttributes={{ [dataAttrName]: dataId }}
     />

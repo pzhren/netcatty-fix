@@ -38,6 +38,12 @@ interface ComboboxProps {
      * to false so other combobox users (font pickers, etc.) are untouched.
      */
     compact?: boolean;
+    /**
+     * Let the dropdown float wider than the trigger (min = trigger width, up to
+     * 520px) and wrap long labels onto extra lines instead of truncating with
+     * ellipsis — used by model pickers so long model names are never folded.
+     */
+    fitContentWidth?: boolean;
 }
 
 export const comboboxWheelDeltaToPixels = (deltaY: number, deltaMode: number): number => {
@@ -102,7 +108,7 @@ export const focusComboboxInput = (
 
 export const selectComboboxInputIfFocused = (
     input: ComboboxFocusableInput | null,
-    activeElement: Element | null,
+    activeElement: Element | ComboboxFocusableInput | null,
 ): void => {
     if (input && input === activeElement) input.select()
 }
@@ -221,6 +227,7 @@ export function Combobox({
     ariaLabel,
     dataAttributes,
     compact = false,
+    fitContentWidth = false,
 }: ComboboxProps) {
     const [open, setOpen] = React.useState(false)
     const [inputValue, setInputValue] = React.useState("")
@@ -556,11 +563,17 @@ export function Combobox({
             </PopoverTrigger>
             <PopoverContent
                 data-combobox-portal="true"
-                className={cn("app-no-drag p-0 border-border/60", className)}
+                className={cn(
+                    "app-no-drag p-0 border-border/60",
+                    fitContentWidth && "max-w-[min(520px,90vw)]",
+                    className,
+                )}
                 align="start"
                 sideOffset={4}
                 onOpenAutoFocus={(e) => e.preventDefault()}
-                style={{ width: 'var(--radix-popover-trigger-width)' }}
+                style={fitContentWidth
+                    ? { width: 'max-content', minWidth: 'var(--radix-popover-trigger-width)' }
+                    : { width: 'var(--radix-popover-trigger-width)' }}
             >
                 {/* Options List */}
                 <ComboboxOptionsList id={listboxId} listbox compact={compact} scrollRef={optionsScrollRef} onScrollCapture={handleOptionsScrollCapture}>
@@ -630,7 +643,10 @@ export function Combobox({
                                             <span className="shrink-0 text-muted-foreground">{option.icon}</span>
                                         )}
                                         {compact ? (
-                                            <span className="flex-1 min-w-0 truncate" style={option.labelStyle}>
+                                            <span
+                                                className={fitContentWidth ? "flex-1 min-w-0 whitespace-normal break-words" : "flex-1 min-w-0 truncate"}
+                                                style={option.labelStyle}
+                                            >
                                                 {option.label}
                                                 {option.sublabel && (
                                                     <span className="text-muted-foreground"> · {option.sublabel}</span>
