@@ -19,6 +19,20 @@
 
 ---
 
+## UI Preview
+
+> All screenshots are generated inside a **fully isolated demo profile**: hostnames, IP addresses (`192.0.2.x` / `198.51.100.x` / `203.0.113.x` — IETF RFC 5737 documentation-only ranges), paths and conversations are **100% fictional** and contain no real servers or personal information.
+
+| AI Workbench (Smart / Supervisor / Autonomous / Collab modes + per-agent model mapping) | AI Monitor (cross-session task aggregation & in-place follow-up) |
+| --- | --- |
+| ![AI Workbench](docs/screenshots/ai-workbench.png) | ![AI Monitor](docs/screenshots/ai-monitor.png) |
+
+| Host Vault (grouped servers, tags and density views) | Model Providers (multi-provider setup & model selection) |
+| --- | --- |
+| ![Host Vault](docs/screenshots/vault-hosts.png) | ![Model Providers](docs/screenshots/model-providers.png) |
+
+---
+
 ## 1. AI Monitor — every AI task across every server, in one place
 
 A workstation usually holds a dozen SSH sessions, each with its own AI conversation. Switching between
@@ -143,6 +157,14 @@ your attention, and the local agent keeps execution on real servers.**
 
 ---
 
+## Recent enhancements (Dec 2026)
+
+- **AI Workbench & multi-agent squads**: four modes (Smart / Supervisor / Autonomous / Collab); squads list only enabled and locally detected agents (including Cursor runtime detection); drag-resizable squad panel; full-width model dropdowns; one-click apply host model to all executors
+- **Session reuse & IP-ban guard**: `host_open` and workbench host connections reuse existing connected/connecting sessions (preferring the user's active terminal window) instead of opening new tabs or repeated SSH logins; disconnecting the workbench binding never closes a user's visible terminal tab
+- **Chat & reading experience**: KaTeX inline/block LaTeX rendering; LLM-generated "next step" suggestions grounded in current project progress (multi-provider fallback plus tightened local extraction); chat links open in the right sidebar and sync with favorite websites; branch chat floating windows, image split-tab viewer, and on-disk cache for inline generated images
+- **Clear history workspace ownership**: conversations group by their bound `workDir` instead of drifting with terminal `lastCwd`; each session row supports manual 📁 folder reassignment (persisted override)
+- **Phone monitor upgrades**: grouped tool-process cards, live progress bar, queueing and ⚡ steering/interrupt, 🎤 voice input (defaults to transcribe-into-composer for manual send), HTTPS self-signed access, and inline cached generated images served to the phone UI
+
 ## Other fixes (vs upstream)
 
 - **Whole-window freeze ~10 s after launch** — the auto run-summary effect and a `useCallback` dependency formed a self-feeding loop (~127 commits/s). Fixed with a latch and a tighter guard; verified with a 55 s continuous heartbeat on the full original dataset. Details in [docs/freeze-fix.md](docs/freeze-fix.md)
@@ -177,6 +199,18 @@ layout — **do not copy `Netcatty.exe` alone**.
 - Verified on Windows x64 only; unsigned, so some AV products may warn
 - Autonomous mode spends your own model quota — set round and wall-clock caps before long runs
 - This branch is not guaranteed to track upstream continuously
+
+## README & screenshot maintenance
+
+- **On every feature update or new Release**: update feature descriptions and highlights in both `README.zh-CN.md` and `README.md`, and regenerate the screenshots in `docs/screenshots/` when UI changes.
+- **Privacy red lines (mandatory)**: screenshots must never reveal real hostnames, public/private IPs, SSH usernames, local user paths (e.g. `C:\Users\<name>` or personal project directories), API keys / tokens, or real chat content.
+- **Standard screenshot pipeline**: run the bundled script, which launches a **temporary isolated userData demo instance**, injects fictional demo data, captures via Win32 `PrintWindow` (Python + Pillow required), and cleans everything up automatically:
+
+  ```bash
+  node scripts/update-readme-screenshots.cjs
+  ```
+
+  The script only uses RFC 5737 documentation IPs, fictional paths and fake API keys. **Never** capture directly from a production profile, and **never** capture Settings → AI → Agent (it renders real local CLI executable paths).
 
 ## License
 
